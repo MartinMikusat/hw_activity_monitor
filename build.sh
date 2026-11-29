@@ -2,13 +2,13 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ODIN_LIBS=$(CDPATH= cd -- "$ROOT/../odin_libraries" && pwd)
-NEO_DIR=$(CDPATH= cd -- "$ROOT/../hw_interface" && pwd)
+. "$ROOT/../odin_libraries/scripts/odin-collections.sh"
+UI_METAL=$(odin_collection_file hw_interface ui.metal)
 BUILD="$ROOT/build"
 mkdir -p "$BUILD"
 # The app embeds this precompiled shader library (shaders.odin).
-if [ ! -s "$BUILD/ui.metallib" ] || [ "$NEO_DIR/hw_interface/ui.metal" -nt "$BUILD/ui.metallib" ]; then
-  xcrun -sdk macosx metal -c "$NEO_DIR/hw_interface/ui.metal" -o "$BUILD/ui.air"
+if [ ! -s "$BUILD/ui.metallib" ] || [ "$UI_METAL" -nt "$BUILD/ui.metallib" ]; then
+  xcrun -sdk macosx metal -c "$UI_METAL" -o "$BUILD/ui.air"
   xcrun -sdk macosx metallib "$BUILD/ui.air" -o "$BUILD/ui.metallib"
   rm -f "$BUILD/ui.air"
 fi
@@ -38,10 +38,7 @@ esac
 # notify.odin.
 # shellcheck disable=SC2086
 hw-odin build "$ROOT" $FLAGS \
-  -collection:hw_interface="$NEO_DIR/hw_interface" \
-  -collection:ui_framework="$ODIN_LIBS/hw_odin_ui_framework" \
-  -collection:hw_odin_ui_components="$ODIN_LIBS/hw_odin_ui_components" \
-  -collection:native_update="$ODIN_LIBS/hw_odin_native_update" \
+  $(odin_collection_flags hw_interface ui_framework hw_odin_ui_components native_update) \
   -extra-linker-flags:"-framework AppKit -framework Foundation -framework UserNotifications -framework ServiceManagement -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics" \
   -out:"$BUILD/hw_activity_monitor"
 echo "[hw_activity_monitor] built $BUILD/hw_activity_monitor ($MODE)"
