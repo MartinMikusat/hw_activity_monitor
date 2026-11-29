@@ -12,7 +12,7 @@ spec.loader.exec_module(release)
 release.configure(
     root,
     app_name="hw_activity_monitor",
-    bundle_id="com.halwayland.hw_activity_monitor",
+    bundle_id="com.halwayland.hw-activity-monitor",
     team_id="5242LK8KGW",
     repo="MartinMikusat/hw_activity_monitor",
     built_app="build/hw_activity_monitor-release.app",

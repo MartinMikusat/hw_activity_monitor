@@ -18,6 +18,7 @@ import "core:thread"
 import "core:time"
 import native_update "native_update:."
 
+UPDATE_BUNDLE_ID :: "com.halwayland.hw-activity-monitor"
 UPDATE_BUNDLE_NAME :: "hw_activity_monitor.app"
 UPDATE_INTERVAL :: time.Hour
 
@@ -32,7 +33,7 @@ update_busy: bool
 update_config :: proc() -> native_update.Config {
 	return {
 		feed_url    = UPDATE_FEED_URL,
-		bundle_id   = LAUNCH_AGENT_LABEL,
+		bundle_id   = UPDATE_BUNDLE_ID,
 		team_id     = UPDATE_TEAM_ID,
 		bundle_name = UPDATE_BUNDLE_NAME,
 	}

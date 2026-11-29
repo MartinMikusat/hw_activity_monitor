@@ -9,7 +9,7 @@ set -eu
 APP_DIR=$1
 BINARY=$2
 VERSION=$3
-LABEL=com.halwayland.hw_activity_monitor
+BUNDLE_ID=com.halwayland.hw-activity-monitor
 EXECUTABLE="$APP_DIR/Contents/MacOS/hw_activity_monitor"
 
 mkdir -p "$APP_DIR/Contents/MacOS"
@@ -30,7 +30,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>$LABEL</string>
+	<string>$BUNDLE_ID</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
