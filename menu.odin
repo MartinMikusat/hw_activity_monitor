@@ -13,6 +13,7 @@ import "core:time"
 LAUNCH_AGENT_LABEL :: "com.halwayland.hw_activity_monitor"
 
 status_menu: Id
+status_menu_dock_item: Id
 
 // status_menu_show pops the status item menu for a right-click. The menu is
 // built once and kept for the process lifetime.
@@ -22,6 +23,9 @@ status_menu_show :: proc(button: Id, event: Id) {
 	}
 	if status_menu == nil || event == nil {
 		return
+	}
+	if status_menu_dock_item != nil {
+		msg_void_i(status_menu_dock_item, sel_registerName("setState:"), panel_docked ? 1 : 0)
 	}
 	msg_void_id_id_id(
 		objc_getClass("NSMenu"),
@@ -37,6 +41,16 @@ status_menu_build :: proc() -> Id {
 	if menu == nil {
 		return nil
 	}
+	dock_item := msg_id_id_id(
+		menu,
+		sel_registerName("addItemWithTitle:action:keyEquivalent:"),
+		nsstring("Docked Mode"),
+		sel_registerName("toggleDocked:"),
+		nsstring(""),
+	)
+	msg_void_id(dock_item, sel_registerName("setTarget:"), panel_window.controller)
+	status_menu_dock_item = dock_item
+
 	settings_item := msg_id_id_id(
 		menu,
 		sel_registerName("addItemWithTitle:action:keyEquivalent:"),
@@ -70,6 +84,16 @@ status_menu_build :: proc() -> Id {
 	)
 	msg_void_id(quit_item, sel_registerName("setTarget:"), panel_window.controller)
 	return menu
+}
+
+// panel_toggle_docked_callback switches docked mode from the status menu;
+// enabling it also shows the panel if it was closed.
+panel_toggle_docked_callback :: proc "c" (self: Id, cmd: Sel, sender: Id) {
+	context = runtime.default_context()
+	panel_toggle_docked()
+	if panel_docked && !panel_window.visible {
+		panel_window_show()
+	}
 }
 
 // panel_open_settings_callback opens the panel directly in settings, whether it

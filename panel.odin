@@ -1,96 +1,102 @@
-// The panel surface: clay layout over the current snapshot, rendered through
-// the ui_framework draw list into the panel's Metal layer.
+// The panel surface: hw_neobrutalism (neo) layout and components rendered into
+// the panel's CAMetalLayer.
 //
-// panel_window.odin owns the window, view, layer, input, and animation clock;
-// this file owns the renderer, the layout, and the draw call. Every frame is
-// laid out from scratch, so content changes and scrolling never touch AppKit
-// views.
+// panel_window.odin owns the window, view, layer, docked-mode window behavior,
+// input events, and display-link clock; this file owns the neo.Scene,
+// neo.Renderer, layout geometry, and draw call.
 
 package activity_monitor
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:strings"
 import NS "core:sys/darwin/Foundation"
-import hw_clay "hw_clay:."
-import hw_clay_ui "ui_framework:clay"
-import coretext "ui_framework:coretext"
-import draw "ui_framework:draw"
-import ui "ui_framework:core"
-import metal "ui_framework:metal"
+import AK "vendor:darwin/AppKit"
+import text_input "hw_odin_ui_components:text_input"
+import neo "neo:."
 import QC "vendor:darwin/QuartzCore"
 import MTL "vendor:darwin/Metal"
 
-PANEL_WIDTH :: 720
-PANEL_MIN_HEIGHT :: 160
-PANEL_MAX_HEIGHT :: 672 // rows: the sticky process rows need more room than the old 560
-PANEL_ROW_HEIGHT :: f32(20)
-PANEL_FONT_SIZE :: u16(12)
-// Stats columns are fixed width so the CPU and memory values line up
-// vertically across rows. The widths cover the widest realistic text at
-// PANEL_FONT_SIZE (Iosevka at 12 px advances 6 px per character): "2400%",
-// "1023.9 MB", "avg 2400%", and "+1023.9 MB". Everything left over belongs to
-// the name column.
-PANEL_STAT_CPU_WIDTH :: f32(42)
-PANEL_STAT_GPU_WIDTH :: f32(42)
-PANEL_STAT_MEMORY_WIDTH :: f32(62)
-PANEL_STAT_WINDOW_CPU_WIDTH :: f32(42)
-PANEL_STAT_WINDOW_MEMORY_WIDTH :: f32(70)
-PANEL_SPARK_WIDTH :: f32(60)
-// The maximized dashboard gives every group a block at least this many rows
-// tall, with its chart spanning the block. A block with fewer rows is padded
-// with blank rows so the chart always has room; the chart column is a third of
-// the panel's content width and the axis line sits under the series.
-PANEL_CHART_MIN_ROWS :: 4
-PANEL_CHART_AXIS_HEIGHT :: f32(18)
-PANEL_CHART_GAP :: 10
-// The label column sits between the rows and the chart, wide enough for the
-// longest pair of values it can hold ("MEM 1023.9 MB peak 1023.9 MB").
-PANEL_CHART_LABEL_WIDTH :: f32(190)
-// The rank column holds the index number on group rows; process rows keep the
-// column empty and put their rank inline, indented, next to the label.
-PANEL_RANK_WIDTH :: f32(22)
-PANEL_PROCESS_RANK_WIDTH :: f32(38)
+PANEL_WIDTH :: 792
+PANEL_MIN_HEIGHT :: 180
+PANEL_MAX_HEIGHT :: 680
+PANEL_HEADER_HEIGHT :: f32(46)
+PANEL_LABELS_HEIGHT :: f32(24)
+PANEL_ROW_HEIGHT :: f32(24)
+PANEL_ROW_GAP :: f32(6)
+PANEL_PADDING_X :: f32(10)
+PANEL_PADDING_Y :: f32(8)
+PANEL_FONT_SIZE :: f32(12)
+PANEL_STAT_CPU_WIDTH :: f32(46)
+PANEL_STAT_GPU_WIDTH :: f32(46)
+PANEL_STAT_MEMORY_WIDTH :: f32(66)
+PANEL_STAT_WINDOW_CPU_WIDTH :: f32(48)
+PANEL_STAT_WINDOW_MEMORY_WIDTH :: f32(76)
+PANEL_SPARK_WIDTH :: f32(64)
+PANEL_RANK_WIDTH :: f32(24)
+PANEL_PROCESS_RANK_WIDTH :: f32(36)
 PANEL_PROCESS_RANK_CHARS :: 6
 
-// The rank cell's text: the indented inline rank on process rows.
-panel_process_rank_text :: proc(rank: int) -> string {
-	if rank <= 0 {
-		return ""
-	}
-	return fmt.tprintf("    %d", rank)
-}
-// The gap between a row's cells. Kept small so names get the space.
-PANEL_ROW_GAP :: 6
-PANEL_PADDING_HORIZONTAL :: u16(6)
-PANEL_PADDING_VERTICAL :: u16(6)
-PANEL_FRAME_SECONDS :: f32(1.0 / 60.0)
+// Maximized dashboard geometry.
+PANEL_CHART_MIN_ROWS :: 4
+PANEL_CHART_AXIS_HEIGHT :: f32(18)
+PANEL_CHART_GAP :: f32(10)
+PANEL_CHART_LABEL_WIDTH :: f32(190)
+PANEL_BLOCK_PADDING :: f32(8)
+PANEL_BLOCK_GAP :: f32(8)
+PANEL_MAXIMIZED_MARGIN :: f64(16)
+
+// Downsampling caps so sparklines and maximized charts never approach neo.MAX_DRAWS (1536).
+PANEL_SPARK_MAX_POINTS :: 20
+PANEL_CHART_MAX_POINTS :: 32
+
+// Display limits shared with ui.odin.
 UI_GROUP_LIMIT :: 10
 UI_GROUP_MIN_PERCENT :: 0.5
 UI_GROUP_MEMORY_MIN_MB :: 1024
 UI_PROCESS_LIMIT_PER_GROUP :: 4
 UI_PROCESS_MIN_PERCENT :: 1.0
 UI_PROCESS_MEMORY_MIN_MB :: 512
-SETTINGS_ROW_COUNT :: 11
-SETTINGS_FIELD_WIDTH :: f32(90)
-SETTINGS_BUTTON_WIDTH :: f32(64)
-FONT_BODY :: ui.Font_Handle(1)
-FONT_BOLD :: ui.Font_Handle(2)
 
-Panel_Palette :: struct {
-	background:  hw_clay.Color,
-	border:      hw_clay.Color,
-	text:        hw_clay.Color,
-	secondary:   hw_clay.Color,
-	field:       hw_clay.Color,
-	field_focus: hw_clay.Color,
-	error:       hw_clay.Color,
-	// Rank highlights: the row background and the index color for the top
-	// consumer (red) and the next three (yellow).
-	rank_red:        hw_clay.Color,
-	rank_red_text:   hw_clay.Color,
-	rank_yellow:     hw_clay.Color,
-	rank_yellow_text: hw_clay.Color,
+// Settings modal geometry.
+SETTINGS_PANEL_HEIGHT :: f32(456)
+SETTINGS_FIELD_WIDTH :: f32(104)
+SETTINGS_FIELD_HEIGHT :: f32(32)
+SETTINGS_SEGMENT_HEIGHT :: f32(34)
+SETTINGS_CHECK_HEIGHT :: f32(26)
+SETTINGS_BUTTON_HEIGHT :: f32(32)
+
+Panel_Control_Id :: enum u64 {
+	None = 0,
+	Copy,
+	Sort,
+	Dock,
+	Maximize,
+	Restore,
+	Settings,
+	List_Viewport,
+	List_Scroll_H,
+	List_Scroll_V,
+	Settings_Window,
+	Settings_Interval,
+	Settings_Theme_Group,
+	Settings_Theme_System,
+	Settings_Theme_Light,
+	Settings_Theme_Dark,
+	Settings_Check_Cpu,
+	Settings_Check_Gpu,
+	Settings_Check_Memory,
+	Settings_Check_Window_Cpu,
+	Settings_Check_Window_Memory,
+	Settings_Cancel,
+	Settings_Save,
+}
+
+LIST_SCROLL_IDS :: neo.Scroll_Area_Ids{
+	viewport   = neo.Id(Panel_Control_Id.List_Viewport),
+	horizontal = neo.Id(Panel_Control_Id.List_Scroll_H),
+	vertical   = neo.Id(Panel_Control_Id.List_Scroll_V),
 }
 
 Panel_Mode :: enum {
@@ -98,13 +104,8 @@ Panel_Mode :: enum {
 	Maximized,
 }
 
-PANEL_MAXIMIZED_MARGIN :: f64(16)
-
 panel_mode: Panel_Mode = .Popover
 
-// Panel_Layout names the content the panel's current size was computed for. A
-// change of layout resizes the window even while the panel is open; rows
-// appearing or disappearing within the list layout do not.
 Panel_Layout :: enum {
 	Popover,
 	Settings,
@@ -114,41 +115,60 @@ Panel_Layout :: enum {
 panel_sized_for: Panel_Layout = .Popover
 
 Panel :: struct {
-	// Surface, created by panel_window.odin.
-	window: ^NS.Panel,
-	view:   ^NS.View,
-	layer:  ^QC.MetalLayer,
-	device: ^MTL.Device,
-	queue:  ^MTL.CommandQueue,
-	// Rendering stack.
-	gpu:      metal.Renderer,
-	text:     coretext.Context,
-	list:     draw.List,
-	renderer: hw_clay_ui.Renderer,
-	clay:     hw_clay.Context,
-	memory:   []u8,
-	// Geometry.
-	width:  f32,
-	height: f32,
-	// Pending wheel delta for the next frame, and a dirty flag for redraws that
-	// happen outside the display link.
-	scroll_delta: [2]f32,
-	draw_dirty:   bool,
-	// True while panel_draw runs: state changes made by a click handler must
-	// not start a nested draw, and resizes must happen before the drawable is
-	// acquired.
+	window:         ^AK.Panel,
+	view:           ^AK.View,
+	layer:          ^QC.MetalLayer,
+	device:         ^MTL.Device,
+	queue:          ^MTL.CommandQueue,
+	scene:          neo.Scene,
+	renderer:       neo.Renderer,
+	scroll:         neo.Scroll_Area,
+	width:          f32,
+	height:         f32,
+	header_bar:     neo.Rect,
+	draw_dirty:     bool,
 	drawing:        bool,
 	draw_scheduled: bool,
 }
 
 panel: Panel
 
-panel_clay_error :: proc(data: hw_clay.Error_Data) {
-	fmt.eprintf("[panel] clay error: %v: %s\n", data.error_type, data.error_text)
+// Pure column geometry for one row/labels strip so labels and values always
+// align and panel_test.odin can verify them without a window.
+Panel_Columns :: struct {
+	rank:          neo.Rect,
+	name:          neo.Rect,
+	cpu:           neo.Rect,
+	gpu:           neo.Rect,
+	memory:        neo.Rect,
+	window_cpu:    neo.Rect,
+	spark:         neo.Rect,
+	window_memory: neo.Rect,
 }
 
-// panel_setup_renderer wires clay and the ui_framework renderer to the layer's
-// device. The layer must already exist.
+// Pure maximized block geometry for one group card.
+Panel_Block_Layout :: struct {
+	card:        neo.Rect,
+	rows_col:    neo.Rect,
+	labels_col:  neo.Rect,
+	label_cpu:   neo.Rect,
+	label_mem:   neo.Rect,
+	label_axis:  neo.Rect,
+	chart_col:   neo.Rect,
+	chart_body:  neo.Rect,
+	chart_axis:  neo.Rect,
+	block_rows:  int,
+}
+
+panel_process_rank_text :: proc(rank: int) -> string {
+	if rank <= 0 {
+		return ""
+	}
+	return fmt.tprintf("    %d", rank)
+}
+
+// --------------------------------------------------------------- setup
+
 panel_setup_renderer :: proc(layer: ^QC.MetalLayer, device: ^MTL.Device, queue: ^MTL.CommandQueue) -> bool {
 	if layer == nil || device == nil || queue == nil {
 		return false
@@ -158,31 +178,13 @@ panel_setup_renderer :: proc(layer: ^QC.MetalLayer, device: ^MTL.Device, queue: 
 	panel.queue = queue
 	panel.width = PANEL_WIDTH
 	panel.height = PANEL_MIN_HEIGHT
+	panel.scene.theme = panel_theme_for(panel_is_dark())
+	panel.scroll = neo.scroll_area_init()
 
-	if !metal.renderer_init(
-		&panel.gpu,
-		rawptr(device),
-		pixel_format = uint(MTL.PixelFormat.BGRA8Unorm),
-		metallib_data = UI_METALLIB,
-	) {
+	if !neo.renderer_init(&panel.renderer, device, .BGRA8Unorm, UI_METALLIB) {
+		fmt.eprintln("[panel] neo renderer_init failed")
 		return false
 	}
-	coretext.context_init(&panel.text)
-	draw.list_init(&panel.list, pixel_ratio = 2)
-	panel.renderer = {
-		list            = &panel.list,
-		text            = &panel.text,
-		viewport_height = panel.height,
-	}
-	hw_clay_ui.renderer_register_font(&panel.renderer, FONT_BODY, "Iosevka")
-	hw_clay_ui.renderer_register_font(&panel.renderer, FONT_BOLD, "Iosevka-Bold")
-
-	panel.memory = make([]u8, hw_clay.min_memory_size())
-	if !hw_clay.initialize(&panel.clay, panel.memory, {panel.width, panel.height}, {handler = panel_clay_error}) {
-		fmt.eprintln("[panel] clay initialize failed")
-		return false
-	}
-	hw_clay.set_measure_text_function(&panel.clay, hw_clay_ui.measure_text, &panel.renderer)
 	panel_sync_layer(panel.width, panel.height)
 	return true
 }
@@ -194,8 +196,6 @@ panel_rows :: proc() -> []Ui_Row {
 	return ui_state.snapshot.rows
 }
 
-// panel_stats reports which stat columns the current snapshot asks for; before
-// the first snapshot, show everything.
 panel_stats :: proc() -> Stat_Selection {
 	if ui_state.snapshot == nil {
 		return {cpu = true, memory = true, window_cpu = true, window_memory = true}
@@ -203,11 +203,6 @@ panel_stats :: proc() -> Stat_Selection {
 	return config_stat_selection(ui_state.snapshot.config)
 }
 
-// panel_name_chars reports how many characters fit in the name column for a
-// stat selection; row labels are elided to it so long names never collide with
-// the stats. Iosevka advances half the font size per character, and one
-// character is reserved as a margin so a label that exactly fills the column is
-// never cut by the clip.
 panel_name_chars :: proc(stats: Stat_Selection) -> int {
 	fixed := PANEL_RANK_WIDTH
 	columns := 0
@@ -231,149 +226,118 @@ panel_name_chars :: proc(stats: Stat_Selection) -> int {
 		fixed += PANEL_STAT_WINDOW_MEMORY_WIDTH
 		columns += 1
 	}
-	// The rank cell and the name share the row with the stat columns, so there
-	// is one more gap than stat columns.
-	gaps := f32((columns + 1) * PANEL_ROW_GAP)
-	width := f32(PANEL_WIDTH-PANEL_PADDING_HORIZONTAL*2) - fixed - gaps
-	return int(width / (f32(PANEL_FONT_SIZE) * 0.5)) - 1
+	gaps := f32(columns + 1) * PANEL_ROW_GAP
+	// Reserve padding, shadow depth, and scrollbar gutter so elided names never
+	// collide with the stat columns.
+	usable := f32(PANEL_WIDTH) - PANEL_PADDING_X * 2 - neo.SCROLL_GUTTER - 12 - 4 - fixed - gaps
+	return max(12, int(usable / (PANEL_FONT_SIZE * 0.5)) - 1)
 }
 
-// panel_rank_background tints the top of the ranking: red for the first place,
-// yellow for the next three, on group rows only. Process rows stay uncolored —
-// their rank number carries the highlight instead, so the group tint remains
-// the loudest thing on the panel.
-panel_rank_background :: proc(row: Ui_Row, palette: Panel_Palette) -> hw_clay.Color {
-	if row.kind != .Group || row.rank <= 0 {
-		return {}
+// --------------------------------------------------------------- pure layout
+
+panel_chart_column_width :: proc(content_width: f32) -> f32 {
+	return max(120, content_width / 3)
+}
+
+panel_block_rows :: proc(row_count: int) -> int {
+	return max(PANEL_CHART_MIN_ROWS, row_count)
+}
+
+panel_compute_columns :: proc(bounds: neo.Rect, stats: Stat_Selection, show_spark: bool) -> Panel_Columns {
+	cols: Panel_Columns
+	// Place fixed stat columns from the right edge inward; everything between
+	// rank and the first stat belongs to Process.
+	right := bounds.x + bounds.w
+	if stats.window_memory {
+		right -= PANEL_STAT_WINDOW_MEMORY_WIDTH
+		cols.window_memory = {right, bounds.y, PANEL_STAT_WINDOW_MEMORY_WIDTH, bounds.h}
+		right -= PANEL_ROW_GAP
 	}
-	return row.rank == 1 ? palette.rank_red : row.rank <= 4 ? palette.rank_yellow : hw_clay.Color{}
+	if stats.window_cpu {
+		if show_spark {
+			right -= PANEL_SPARK_WIDTH
+			cols.spark = {right, bounds.y, PANEL_SPARK_WIDTH, bounds.h}
+			right -= PANEL_ROW_GAP
+		}
+		right -= PANEL_STAT_WINDOW_CPU_WIDTH
+		cols.window_cpu = {right, bounds.y, PANEL_STAT_WINDOW_CPU_WIDTH, bounds.h}
+		right -= PANEL_ROW_GAP
+	}
+	if stats.memory {
+		right -= PANEL_STAT_MEMORY_WIDTH
+		cols.memory = {right, bounds.y, PANEL_STAT_MEMORY_WIDTH, bounds.h}
+		right -= PANEL_ROW_GAP
+	}
+	if stats.gpu {
+		right -= PANEL_STAT_GPU_WIDTH
+		cols.gpu = {right, bounds.y, PANEL_STAT_GPU_WIDTH, bounds.h}
+		right -= PANEL_ROW_GAP
+	}
+	if stats.cpu {
+		right -= PANEL_STAT_CPU_WIDTH
+		cols.cpu = {right, bounds.y, PANEL_STAT_CPU_WIDTH, bounds.h}
+		right -= PANEL_ROW_GAP
+	}
+
+	cols.rank = {bounds.x, bounds.y, PANEL_RANK_WIDTH, bounds.h}
+	name_x := cols.rank.x + cols.rank.w + PANEL_ROW_GAP
+	cols.name = {name_x, bounds.y, max(24, right - name_x), bounds.h}
+	return cols
 }
 
-panel_rank_text_color :: proc(row: Ui_Row, palette: Panel_Palette) -> hw_clay.Color {
-	switch row.rank {
-	case 1:
-		return palette.rank_red_text
-	case 2, 3, 4:
-		return palette.rank_yellow_text
+panel_compute_block_layout :: proc(x, y, width: f32, row_count: int) -> Panel_Block_Layout {
+	block_rows := panel_block_rows(row_count)
+	inner_height := f32(block_rows) * PANEL_ROW_HEIGHT
+	card_height := inner_height + PANEL_BLOCK_PADDING * 2
+	inner_x := x + PANEL_BLOCK_PADDING
+	inner_y := y + PANEL_BLOCK_PADDING
+	inner_w := max(1, width - PANEL_BLOCK_PADDING * 2)
+
+	chart_w := panel_chart_column_width(inner_w)
+	label_w := PANEL_CHART_LABEL_WIDTH
+	rows_w := max(120, inner_w - chart_w - label_w - PANEL_CHART_GAP * 2)
+
+	rows_col := neo.Rect{inner_x, inner_y, rows_w, inner_height}
+	labels_col := neo.Rect{rows_col.x + rows_col.w + PANEL_CHART_GAP, inner_y, label_w, inner_height}
+	chart_col := neo.Rect{labels_col.x + labels_col.w + PANEL_CHART_GAP, inner_y, chart_w, inner_height}
+
+	body_h := max(4, inner_height - PANEL_CHART_AXIS_HEIGHT)
+	half_h := body_h / 2
+
+	return {
+		card       = {x, y, width, card_height},
+		rows_col   = rows_col,
+		labels_col = labels_col,
+		label_cpu  = {labels_col.x, inner_y, label_w, half_h},
+		label_mem  = {labels_col.x, inner_y + half_h, label_w, half_h},
+		label_axis = {labels_col.x, inner_y + body_h, label_w, PANEL_CHART_AXIS_HEIGHT},
+		chart_col  = chart_col,
+		chart_body = {chart_col.x, inner_y, chart_w, body_h},
+		chart_axis = {chart_col.x, inner_y + body_h, chart_w, PANEL_CHART_AXIS_HEIGHT},
+		block_rows = block_rows,
+	}
+}
+
+panel_window_text :: proc(seconds: f64) -> string {
+	switch {
+	case seconds >= 3600:
+		return fmt.tprintf("%.0fh", seconds / 3600)
+	case seconds >= 60:
+		return fmt.tprintf("%.0fm", seconds / 60)
 	case:
-		return palette.secondary
+		return fmt.tprintf("%.0fs", seconds)
 	}
 }
 
-// panel_draw_sparklines draws each group's windowed CPU series as a polyline
-// inside the element reserved for it. It runs after the clay commands, inside
-// the same opacity and transform, so the line animates with the panel; the
-// element box comes from clay's layout.
-panel_draw_sparklines :: proc(rows: []Ui_Row, palette: Panel_Palette) {
-	color := hw_clay_ui.color_to_draw(palette.secondary)
-	for row, index in rows {
-		if len(row.spark) < 2 {
-			continue
-		}
-		data := hw_clay.get_element_data(&panel.clay, hw_clay.id_indexed("panel-spark", u32(index)))
-		if !data.found {
-			continue
-		}
-		box := hw_clay_ui.rect_to_draw(&panel.renderer, data.bounding_box)
-		if box.w <= 1 || box.h <= 1 {
-			continue
-		}
-		peak: f32
-		for value in row.spark {
-			peak = max(peak, value)
-		}
-		if peak <= 0 {
-			continue
-		}
-		scale := box.h / peak
-		draw.path_begin(&panel.list)
-		draw.path_move_to(&panel.list, box.x, box.y+row.spark[0]*scale)
-		for value, sample_index in row.spark {
-			if sample_index == 0 {
-				continue
-			}
-			x := box.x + box.w*f32(sample_index)/f32(len(row.spark)-1)
-			draw.path_line_to(&panel.list, x, box.y+value*scale)
-		}
-		draw.path_stroke(&panel.list, color, 1, label = "spark")
+panel_window_seconds :: proc() -> f64 {
+	if ui_state.snapshot != nil {
+		return ui_state.snapshot.config.window_seconds
 	}
+	return 600
 }
 
-// panel_draw_charts draws the maximized dashboard's per-group charts: two
-// stacked series, each scaled to its own peak, over a faint baseline, with a dot
-// on the peak sample. The value labels are clay text in the chart column, so
-// they are positioned by the layout and not here.
-panel_draw_charts :: proc(rows: []Ui_Row, palette: Panel_Palette) {
-	for row, index in rows {
-		if row.kind != .Group {
-			continue
-		}
-		data := hw_clay.get_element_data(&panel.clay, hw_clay.id_indexed("panel-chart", u32(index)))
-		if !data.found {
-			continue
-		}
-		box := hw_clay_ui.rect_to_draw(&panel.renderer, data.bounding_box)
-		if box.w <= 1 || box.h <= 2 {
-			continue
-		}
-		half := box.h / 2
-		panel_draw_series(box.x, box.y, box.w, half, row.spark, palette.text, palette)
-		panel_draw_series(box.x, box.y+half, box.w, half, row.spark_memory, palette.secondary, palette)
-	}
-}
+// --------------------------------------------------------------- sizing
 
-// panel_draw_series draws one windowed series across a band, scaled to its own
-// peak: a faint baseline at the band's bottom, the series line, and a dot where
-// the peak sample sits.
-panel_draw_series :: proc(
-	x, y, width, height: f32,
-	series: []f32,
-	color: hw_clay.Color,
-	palette: Panel_Palette,
-) {
-	if len(series) < 2 || width <= 1 || height <= 2 {
-		return
-	}
-	peak: f32
-	for value in series {
-		peak = max(peak, value)
-	}
-	if peak <= 0 {
-		return
-	}
-	draw.solid(&panel.list, {x, y + height - 1, width, 1}, hw_clay_ui.color_to_draw(palette.border))
-
-	scale := (height - 1) / peak
-	draw.path_begin(&panel.list)
-	draw.path_move_to(&panel.list, x, y+height-1-series[0]*scale)
-	for value, index in series {
-		if index == 0 {
-			continue
-		}
-		sample_x := x + width*f32(index)/f32(len(series)-1)
-		draw.path_line_to(&panel.list, sample_x, y+height-1-value*scale)
-	}
-	draw.path_stroke(&panel.list, hw_clay_ui.color_to_draw(color), 1, label = "chart")
-
-	peak_index := 0
-	for value, index in series {
-		if value > series[peak_index] {
-			peak_index = index
-		}
-	}
-	dot_x := x + width*f32(peak_index)/f32(len(series)-1)
-	dot_y := y + height - 1 - series[peak_index]*scale
-	draw.solid(&panel.list, {dot_x - 1, dot_y - 1, 2, 2}, hw_clay_ui.color_to_draw(color))
-}
-
-// panel_content_changed resizes the panel for the current content and fills the
-// new frame in the same turn: a resize invalidates the layer's contents, and
-// waiting for the next turn would show a blank panel until the draw lands.
-//
-// An open panel keeps its size as long as the layout stays the same: rows
-// appearing or disappearing must not move the window, so the list scrolls
-// instead. A change of layout (opening or closing settings, switching modes)
-// resizes even while the panel is open.
 panel_content_changed :: proc() {
 	layout := Panel_Layout.Popover
 	switch {
@@ -393,19 +357,14 @@ panel_content_changed :: proc() {
 	case .Settings:
 		panel_set_size(PANEL_WIDTH, panel_settings_height())
 	case .Popover:
-		// The popover's width is fixed: a mode switch back from maximized must
-		// restore it, or the layout would be laid out in a full-screen-wide
-		// window.
 		panel_set_size(PANEL_WIDTH, panel_popover_height())
 	}
 	panel_draw()
 	panel_check_geometry("content_changed")
 }
 
-// panel_screen_visible_frame is the visible frame of the screen the popover
-// anchors to; the maximized panel fills it, inset by a margin.
 panel_screen_visible_frame :: proc() -> NS.Rect {
-	screen := NS.Screen.mainScreen()
+	screen := AK.Screen.mainScreen()
 	if screen == nil {
 		return panel_ns(0, 0, 1440, 900)
 	}
@@ -422,34 +381,42 @@ panel_maximized_height :: proc() -> f32 {
 	return f32(f64(frame.size.height) - PANEL_MAXIMIZED_MARGIN * 2)
 }
 
-// panel_popover_height is the height the list needs for the rows it has now.
 panel_popover_height :: proc() -> f32 {
 	rows := panel_rows()
+	data_rows := 0
+	for row in rows {
+		if row.kind != .Header {
+			data_rows += 1
+		}
+	}
+	if data_rows == 0 {
+		data_rows = 1
+	}
+	chrome := PANEL_HEADER_HEIGHT + PANEL_LABELS_HEIGHT + PANEL_PADDING_Y * 2 + 12
 	return clamp(
-		f32(PANEL_PADDING_VERTICAL * 2) + f32(len(rows)) * PANEL_ROW_HEIGHT,
+		chrome + f32(data_rows) * (PANEL_ROW_HEIGHT + 2),
 		PANEL_MIN_HEIGHT,
 		PANEL_MAX_HEIGHT,
 	)
 }
 
-// panel_settings_height is the height the settings modal needs.
 panel_settings_height :: proc() -> f32 {
-	return clamp(
-		f32(PANEL_PADDING_VERTICAL*2) + f32(SETTINGS_ROW_COUNT)*PANEL_ROW_HEIGHT,
-		PANEL_MIN_HEIGHT,
-		PANEL_MAX_HEIGHT,
-	)
+	return SETTINGS_PANEL_HEIGHT
 }
 
-// panel_begin_mode_switch changes between the popover and the maximized layout.
-// The switch is instant: no cross-fade, no resize animation. The mode is session
-// state, so a restart starts in the popover.
+panel_settings_resized :: proc() {
+	panel_sized_for = .Settings
+	panel_set_size(PANEL_WIDTH, panel_settings_height())
+	panel_draw()
+}
+
 panel_begin_mode_switch :: proc(mode: Panel_Mode) {
 	if panel_mode == mode {
 		return
 	}
 	panel_mode = mode
-	panel_content_changed() // a mode switch changes the layout, so it resizes
+	panel.scroll = neo.scroll_area_init()
+	panel_content_changed()
 	panel_window_position()
 	panel_mark_dirty()
 }
@@ -461,15 +428,9 @@ panel_set_size :: proc(width, height: f32) {
 	}
 	panel.width = width
 	panel.height = height
-	panel.renderer.viewport_height = height
 	panel_window_set_frame(width, height)
 }
 
-// panel_sync_layer makes the layer's geometry match the panel exactly:
-// contents scale, frame, and drawable size. The layer is ours (the view was
-// handed a CAMetalLayer), and AppKit only resizes it during a later layout
-// pass, so without this the layer can present a surface sized for the previous
-// content. Callers must run this before acquiring a drawable.
 panel_sync_layer :: proc(width, height: f32) {
 	if panel.layer == nil {
 		return
@@ -483,11 +444,6 @@ panel_sync_layer :: proc(width, height: f32) {
 	panel.layer->setDrawableSize({NS.Float(width * scale), NS.Float(height * scale)})
 }
 
-// panel_mark_dirty schedules a draw on the next main-queue turn. Drawing
-// synchronously from an event handler can run before AppKit has applied a
-// window resize, which leaves the layer presenting a stale surface; deferring
-// lets the window, view, and layer settle first. While a draw is in flight the
-// change is only flagged: the running draw picks it up.
 panel_mark_dirty :: proc() {
 	if panel.drawing {
 		panel.draw_dirty = true
@@ -504,31 +460,13 @@ panel_draw_deferred_c :: proc "c" (data: rawptr) {
 	context = runtime.default_context()
 	panel.draw_scheduled = false
 	if !panel_window.visible {
-		return // nothing to show; the next show starts the clock
+		return
 	}
 	panel_draw()
 }
 
-// panel_add_scroll queues one wheel delta; the display link applies it in the
-// next frame so clay can smooth it.
-panel_add_scroll :: proc(delta_x, delta_y: f32) {
-	panel.scroll_delta.x += delta_x
-	panel.scroll_delta.y += delta_y
-}
+// --------------------------------------------------------------- geometry check
 
-panel_apply_scroll :: proc(delta_time: f32) {
-	if panel.scroll_delta.x == 0 && panel.scroll_delta.y == 0 {
-		return
-	}
-	hw_clay.update_scroll_containers(&panel.clay, false, {panel.scroll_delta.x, panel.scroll_delta.y}, delta_time)
-	panel.scroll_delta = {0, 0}
-}
-
-// panel_check_geometry reports a window or drawable whose height does not match
-// the layout height: that mismatch is the signature of a stale frame (the
-// content is encoded at one size and presented at another). It logs only when
-// the mismatch changes, so normal use stays silent and a recurrence lands in
-// the event log with the numbers.
 Panel_Geometry :: struct {
 	valid:           bool,
 	tag:             string,
@@ -552,8 +490,8 @@ panel_check_geometry :: proc(tag: string) {
 		size := panel.layer->drawableSize()
 		drawable_height = f32(size.height)
 	}
-	window_mismatch := abs(window_height-panel.height) > 0.5
-	drawable_mismatch := abs(drawable_height-panel.height*scale) > 1
+	window_mismatch := abs(window_height - panel.height) > 0.5
+	drawable_mismatch := abs(drawable_height - panel.height * scale) > 1
 	if !window_mismatch && !drawable_mismatch {
 		panel_geometry_last = {valid = true, tag = tag, height = panel.height}
 		return
@@ -583,27 +521,81 @@ panel_check_geometry :: proc(tag: string) {
 	))
 }
 
+// --------------------------------------------------------------- input routing
+
+panel_point_in_header_drag_area :: proc(point: neo.Point) -> bool {
+	if !neo.contains(panel.header_bar, point) {
+		return false
+	}
+	for item in neo.controls(&panel.scene) {
+		if neo.contains(item.bounds, point) {
+			return false
+		}
+	}
+	return true
+}
+
+panel_handle_scroll :: proc(point, delta: neo.Point) {
+	if settings.open {
+		return
+	}
+	viewport_clip := neo.Rect{0, 0, panel.width, panel.height}
+	_ = neo.scroll_area_wheel(&panel.scroll, viewport_clip, point, delta)
+	panel_mark_dirty()
+}
+
+panel_handle_neo_event :: proc(event: neo.Event, window_blurred := false) {
+	if !panel_window.visible {
+		return
+	}
+	now := panel_now_s()
+	if event.kind == .Key_Down && !settings.open {
+		if neo.scroll_area_key(&panel.scene, &panel.scroll, LIST_SCROLL_IDS, event.key) {
+			panel_mark_dirty()
+			return
+		}
+	}
+	activated := neo.handle_event(&panel.scene, event, now_s = now, window_blurred = window_blurred)
+	if change := neo.slider_change(&panel.scene); change.id != 0 {
+		_ = neo.scroll_area_change(&panel.scroll, LIST_SCROLL_IDS, change.id, change.value)
+	}
+	if activated != 0 {
+		panel_activate_control(activated)
+	}
+	panel_mark_dirty()
+}
+
+panel_activate_control :: proc(id: neo.Id) {
+	if settings_activate(id) {
+		return
+	}
+	#partial switch Panel_Control_Id(id) {
+	case .Copy:
+		ui_copy_diagnostics()
+	case .Sort:
+		ui_sort_now()
+		panel_mark_dirty()
+	case .Dock:
+		panel_toggle_docked()
+	case .Maximize:
+		panel_begin_mode_switch(.Maximized)
+	case .Restore:
+		panel_begin_mode_switch(.Popover)
+	case .Settings:
+		settings_open()
+	}
+}
+
+// --------------------------------------------------------------- drawing
+
 panel_draw :: proc() {
 	if panel.layer == nil || panel.queue == nil {
 		return
 	}
-	// Per-frame strings (rank numbers, bracketed labels) live in the temporary
-	// allocator; release them once the frame has been encoded.
 	defer free_all(context.temp_allocator)
 	panel.drawing = true
 	defer panel.drawing = false
 
-	// Pointer state and click handling run before the drawable is acquired:
-	// a click can resize the panel (opening or closing settings), and the frame
-	// must be encoded at the size it will be presented with.
-	hw_clay.set_pointer_state(&panel.clay, panel_pointer_position(), panel_window.pointer_down)
-	if panel_window.click_pending {
-		panel_window.click_pending = false
-		panel_handle_click()
-	}
-
-	// The layer must match the panel before the drawable is acquired, so the
-	// texture this frame encodes into is the size it presents at.
 	panel_sync_layer(panel.width, panel.height)
 	scale := f32(1)
 	if panel.window != nil {
@@ -614,653 +606,426 @@ panel_draw :: proc() {
 		return
 	}
 
-	metal.begin_texture_frame(&panel.gpu)
-	coretext.begin_frame(&panel.text, scale, metal.atlas_io(&panel.gpu))
-	draw.list_reset(&panel.list)
-
-	panel_apply_scroll(PANEL_FRAME_SECONDS)
 	rows := panel_rows()
-	palette := panel_palette()
-
-	hw_clay.set_layout_dimensions(&panel.clay, {panel.width, panel.height})
-	commands := panel_build_tree(&panel.clay, rows, palette, panel_mode)
-
-	hw_clay_ui.render_commands(&panel.renderer, commands)
-	if panel_mode == .Maximized {
-		panel_draw_charts(rows, palette)
-	} else if settings.open {
-		panel_draw_settings_caret(palette)
-	} else {
-		panel_draw_sparklines(rows, palette)
-	}
-
-	coretext.flush(&panel.text)
+	now := panel_now_s()
+	panel_compose_scene(&panel.scene, {panel.width, panel.height}, rows, panel_mode, panel_is_dark(), now)
 
 	command_buffer := panel.queue->commandBuffer()
-	if !metal.encode_to_drawable(
-		&panel.gpu,
-		rawptr(command_buffer),
-		rawptr(drawable->texture()),
-		&panel.list,
-		{panel.width, panel.height},
-		scale,
-		{0, 0, 0, 0},
-	) {
-		fmt.eprintln("[panel] encode failed")
+	if command_buffer == nil {
 		return
 	}
+	pass := MTL.RenderPassDescriptor.renderPassDescriptor()
+	color_attachment := pass->colorAttachments()->object(0)
+	color_attachment->setTexture(drawable->texture())
+	color_attachment->setLoadAction(.Clear)
+	color_attachment->setStoreAction(.Store)
+	color_attachment->setClearColor({0, 0, 0, 0})
+
+	encoder := command_buffer->renderCommandEncoderWithDescriptor(pass)
+	if encoder == nil {
+		return
+	}
+	drawable_size := panel.layer->drawableSize()
+	target_px := [2]uint{max(1, uint(math.round(f64(drawable_size.width)))), max(1, uint(math.round(f64(drawable_size.height))))}
+	if !neo.encode(&panel.renderer, &panel.scene, encoder, scale, target_pixels = target_px) {
+		fmt.eprintln("[panel] neo encode failed (overflow=%v, draws=%d, items=%d)\n", panel.scene.overflow, panel.scene.draw_count, panel.scene.item_count)
+	}
+	encoder->endEncoding()
 	command_buffer->presentDrawable(drawable)
 	command_buffer->commit()
 	panel.draw_dirty = false
+
+	if neo.animations_active(&panel.scene) {
+		panel_window_wake_display_link()
+	}
 	panel_check_geometry("draw")
 }
 
-// panel_build_tree lays out the tree for the given mode.
-panel_build_tree :: proc(
-	ctx: ^hw_clay.Context,
+// panel_compose_scene builds one complete neo.Scene frame. Pure wrt Metal/AppKit
+// so panel_test.odin can exercise the full scene headlessly.
+panel_compose_scene :: proc(
+	scene: ^neo.Scene,
+	size: neo.Point,
 	rows: []Ui_Row,
-	palette: Panel_Palette,
 	mode: Panel_Mode,
-) -> []hw_clay.Render_Command {
-	hw_clay.begin_layout(ctx)
-	panel_build_root(ctx, rows, palette, mode)
-	return hw_clay.end_layout(ctx, PANEL_FRAME_SECONDS)
-}
-
-// panel_build_root builds one layout tree: the popover (which owns the settings
-// modal) or the maximized dashboard. The z-index tags the tree so the renderer
-// can cross-fade them independently.
-panel_build_root :: proc(
-	ctx: ^hw_clay.Context,
-	rows: []Ui_Row,
-	palette: Panel_Palette,
-	mode: Panel_Mode,
+	dark: bool,
+	now_s: f64,
 ) {
-	root_id := mode == .Maximized ? hw_clay.id("panel-root-maximized") : hw_clay.id("panel-root")
-	hw_clay.open_element(ctx, root_id)
-	hw_clay.configure_element(ctx, {
-		layout = {
-			layout_direction = .Top_To_Bottom,
-			sizing           = {hw_clay.grow(), hw_clay.grow()},
-			padding          = {
-				left   = PANEL_PADDING_HORIZONTAL,
-				right  = PANEL_PADDING_HORIZONTAL,
-				top    = PANEL_PADDING_VERTICAL,
-				bottom = PANEL_PADDING_VERTICAL,
-			},
-		},
-		background_color = palette.background,
-		// Only the outline: border_all would also set between_children, which
-		// draws separator lines between the settings rows.
-		border = {
-			color = palette.border,
-			width = {left = 1, right = 1, top = 1, bottom = 1},
-		},
-	})
+	scene.theme = panel_theme_for(dark)
+	t := scene.theme
+	neo.begin_frame(scene, size, {0, 0, 0, 0}, animation_time_s = now_s)
 
-	if mode == .Maximized {
-		panel_build_maximized_list(ctx, rows, palette)
-	} else if settings.open {
-		panel_settings_rows(ctx, palette)
+	// Outer neobrutalism card with rounded corners, ink border, and offset shadow.
+	card := neo.Rect{0, 0, max(1, size.x - t.depth), max(1, size.y - t.depth)}
+	neo.panel(scene, card, t.canvas, raised = true)
+
+	if settings.open && mode == .Popover {
+		panel_draw_settings_view(scene, card)
 	} else {
-		panel_build_rows_list(ctx, rows, palette)
+		panel_draw_monitor_view(scene, card, rows, mode, now_s)
 	}
 
-	hw_clay.pop_element(ctx) // root
+	_ = neo.end_frame(scene)
 }
 
-// panel_build_rows_list builds the popover's scrollable group/process list.
-panel_build_rows_list :: proc(ctx: ^hw_clay.Context, rows: []Ui_Row, palette: Panel_Palette) {
-	hw_clay.open_element(ctx, hw_clay.id("panel-list"))
-	hw_clay.configure_element(ctx, {
-		layout = {sizing = {hw_clay.grow(), hw_clay.grow()}, layout_direction = .Top_To_Bottom},
-		clip   = {vertical = true, child_offset = hw_clay.get_scroll_offset(ctx)},
-	})
-
-	for row, index in rows {
-		if row.kind == .Header {
-			panel_push_list_header(ctx, row, palette, .Popover)
-			panel_push_list_labels(ctx, palette, .Popover)
-			continue
-		}
-		panel_push_data_row(ctx, row, index, palette, .Popover)
-	}
-
-	hw_clay.pop_element(ctx) // list
-}
-
-// panel_push_list_header pushes the header row: the title and the panel buttons.
-panel_push_list_header :: proc(
-	ctx: ^hw_clay.Context,
-	row: Ui_Row,
-	palette: Panel_Palette,
-	mode: Panel_Mode,
-) {
-	hw_clay.open_element(ctx, hw_clay.id("panel-header"))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.grow(), hw_clay.fixed(PANEL_ROW_HEIGHT)},
-			child_alignment = {y = .Center},
-			child_gap       = PANEL_ROW_GAP,
-		},
-	})
-	_, color := panel_row_style(row, palette)
-	panel_push_text(ctx, row.name, FONT_BODY, color, {hw_clay.grow(), hw_clay.grow()}, .Left, true)
-	panel_push_button(ctx, hw_clay.id("panel-copy"), "Copy", palette)
-	panel_push_button(ctx, hw_clay.id("panel-sort"), "Sort", palette)
-	if mode == .Maximized {
-		panel_push_button(ctx, hw_clay.id("panel-restore"), "Restore", palette)
-	} else {
-		panel_push_button(ctx, hw_clay.id("panel-maximize"), "Maximize", palette)
-		panel_push_button(ctx, hw_clay.id("settings-gear"), "Settings", palette)
-	}
-	hw_clay.pop_element(ctx)
-}
-
-// panel_push_list_labels pushes the column labels row. The cells carry the same
-// widths and alignment as the data rows, so every label sits over its values.
-// The maximized dashboard also reserves the label and chart columns, so its
-// labels line up with the blocks under them.
-panel_push_list_labels :: proc(ctx: ^hw_clay.Context, palette: Panel_Palette, mode: Panel_Mode) {
-	stats := panel_stats()
-	hw_clay.open_element(ctx, hw_clay.id("panel-labels"))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing           = {hw_clay.grow(), hw_clay.fixed(PANEL_ROW_HEIGHT)},
-			layout_direction = .Left_To_Right,
-			child_alignment  = {y = .Center},
-			child_gap        = mode == .Maximized ? PANEL_CHART_GAP : PANEL_ROW_GAP,
-		},
-	})
-
-	if mode == .Maximized {
-		hw_clay.open_element(ctx, hw_clay.id("panel-labels-rows"))
-		hw_clay.configure_element(ctx, {
-			layout = {
-				sizing           = {hw_clay.grow(), hw_clay.grow()},
-				layout_direction = .Left_To_Right,
-				child_alignment  = {y = .Center},
-				child_gap        = PANEL_ROW_GAP,
-			},
-		})
-		panel_push_stat_labels(ctx, stats, palette, false)
-		hw_clay.pop_element(ctx)
-
-		// Empty cells keep the label and chart columns the blocks' width.
-		hw_clay.open_element(ctx, hw_clay.id("panel-labels-values"))
-		hw_clay.configure_element(ctx, {
-			layout = {sizing = {hw_clay.fixed(PANEL_CHART_LABEL_WIDTH), hw_clay.grow()}},
-		})
-		hw_clay.pop_element(ctx)
-		hw_clay.open_element(ctx, hw_clay.id("panel-labels-chart"))
-		hw_clay.configure_element(ctx, {
-			layout = {sizing = {hw_clay.fixed(panel_chart_column_width(panel.width)), hw_clay.grow()}},
-		})
-		hw_clay.pop_element(ctx)
-	} else {
-		panel_push_stat_labels(ctx, stats, palette, true)
-	}
-
-	hw_clay.pop_element(ctx)
-}
-
-// panel_push_stat_labels pushes the stat column labels, in the order and widths
-// the data rows use.
-panel_push_stat_labels :: proc(
-	ctx: ^hw_clay.Context,
-	stats: Stat_Selection,
-	palette: Panel_Palette,
-	spark: bool,
-) {
-	window := panel_window_text(panel_window_seconds())
-	panel_push_text(
-		ctx,
-		"#",
-		FONT_BODY,
-		palette.secondary,
-		{hw_clay.fixed(PANEL_RANK_WIDTH), hw_clay.grow()},
-		.Right,
-		id = hw_clay.id("panel-label-rank"),
-	)
-	panel_push_text(
-		ctx,
-		"Process",
-		FONT_BODY,
-		palette.secondary,
-		{hw_clay.grow(), hw_clay.grow()},
-		.Left,
-		id = hw_clay.id("panel-label-name"),
-	)
-	if stats.cpu {
-		panel_push_text(
-			ctx,
-			"CPU",
-			FONT_BODY,
-			palette.secondary,
-			{hw_clay.fixed(PANEL_STAT_CPU_WIDTH), hw_clay.grow()},
-			.Right,
-			id = hw_clay.id("panel-label-cpu"),
-		)
-	}
-	if stats.gpu {
-		panel_push_text(
-			ctx,
-			"GPU",
-			FONT_BODY,
-			palette.secondary,
-			{hw_clay.fixed(PANEL_STAT_GPU_WIDTH), hw_clay.grow()},
-			.Right,
-			id = hw_clay.id("panel-label-gpu"),
-		)
-	}
-	if stats.memory {
-		panel_push_text(
-			ctx,
-			"Memory",
-			FONT_BODY,
-			palette.secondary,
-			{hw_clay.fixed(PANEL_STAT_MEMORY_WIDTH), hw_clay.grow()},
-			.Right,
-			id = hw_clay.id("panel-label-memory"),
-		)
-	}
-	if stats.window_cpu {
-		panel_push_text(
-			ctx,
-			fmt.tprintf("%s CPU", window),
-			FONT_BODY,
-			palette.secondary,
-			{hw_clay.fixed(PANEL_STAT_WINDOW_CPU_WIDTH), hw_clay.grow()},
-			.Right,
-			id = hw_clay.id("panel-label-window-cpu"),
-		)
-		if spark {
-			// The series column is a graph, so its label is centered over it
-			// rather than aligned like a number.
-			panel_push_text(
-				ctx,
-				"CPU trend",
-				FONT_BODY,
-				palette.secondary,
-				{hw_clay.fixed(PANEL_SPARK_WIDTH), hw_clay.grow()},
-				.Center,
-				id = hw_clay.id("panel-label-spark"),
-			)
+panel_header_title :: proc(rows: []Ui_Row) -> string {
+	for row in rows {
+		if row.kind == .Header && row.name != "" {
+			return row.name
 		}
 	}
-	if stats.window_memory {
-		// "Mem change", not "10m Mem": the value is a signed change over the
-		// window, and a window prefix reads like another level, not a delta.
-		panel_push_text(
-			ctx,
-			"Mem change",
-			FONT_BODY,
-			palette.secondary,
-			{hw_clay.fixed(PANEL_STAT_WINDOW_MEMORY_WIDTH), hw_clay.grow()},
-			.Right,
-			id = hw_clay.id("panel-label-window-memory"),
-		)
-	}
+	return "Activity Monitor"
 }
 
-// panel_push_data_row pushes one group, process, or note row. The spark column
-// belongs to the popover's per-row sparkline; the maximized dashboard drops it
-// and draws one chart per group instead.
-panel_push_data_row :: proc(
-	ctx: ^hw_clay.Context,
-	row: Ui_Row,
-	row_index: int,
-	palette: Panel_Palette,
-	mode: Panel_Mode,
-) {
-	stats := panel_stats()
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-row", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.grow(), hw_clay.fixed(PANEL_ROW_HEIGHT)},
-			child_alignment = {y = .Center},
-			child_gap       = PANEL_ROW_GAP,
-		},
-		background_color = panel_rank_background(row, palette),
-	})
+panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, mode: Panel_Mode, show_controls: bool) {
+	t := scene.theme
+	bar := neo.Rect{card.x + t.border, card.y + t.border, max(1, card.w - t.border * 2), PANEL_HEADER_HEIGHT - t.border}
+	panel.header_bar = bar
 
-	_, color := panel_row_style(row, palette)
-	// The header spans the full width and carries the panel buttons; data rows
-	// start with the rank cell, then the growing name. Every row pushes the same
-	// enabled columns, empty where a row has no value, so the table stays aligned
-	// vertically.
-	rank_text := ""
-	if row.kind == .Group {
-		rank_text = row.rank > 0 ? fmt.tprintf("%d", row.rank) : ""
-	}
-	panel_push_text(
-		ctx,
-		rank_text,
-		FONT_BODY,
-		panel_rank_text_color(row, palette),
-		{hw_clay.fixed(PANEL_RANK_WIDTH), hw_clay.grow()},
-		.Right,
-	)
-	if row.kind == .Process {
-		panel_push_text(
-			ctx,
-			panel_process_rank_text(row.rank),
-			FONT_BODY,
-			panel_rank_text_color(row, palette),
-			{hw_clay.fixed(PANEL_PROCESS_RANK_WIDTH), hw_clay.grow()},
-			.Right,
-		)
-	}
-	panel_push_text(ctx, row.name, FONT_BODY, color, {hw_clay.grow(), hw_clay.grow()}, .Left, true)
-	if stats.cpu {
-		panel_push_text(
-			ctx,
-			row.cpu,
-			FONT_BODY,
-			palette.text,
-			{hw_clay.fixed(PANEL_STAT_CPU_WIDTH), hw_clay.grow()},
-			.Right,
-		)
-	}
-	if stats.gpu {
-		panel_push_text(
-			ctx,
-			row.gpu,
-			FONT_BODY,
-			palette.text,
-			{hw_clay.fixed(PANEL_STAT_GPU_WIDTH), hw_clay.grow()},
-			.Right,
-		)
-	}
-	if stats.memory {
-		panel_push_text(
-			ctx,
-			row.memory,
-			FONT_BODY,
-			palette.text,
-			{hw_clay.fixed(PANEL_STAT_MEMORY_WIDTH), hw_clay.grow()},
-			.Right,
-		)
-	}
-	if stats.window_cpu {
-		panel_push_text(
-			ctx,
-			row.window_cpu,
-			FONT_BODY,
-			palette.text,
-			{hw_clay.fixed(PANEL_STAT_WINDOW_CPU_WIDTH), hw_clay.grow()},
-			.Right,
-		)
+	// Top header strip tinted lavender (matching hw_neobrutalism chrome).
+	header_fill := t.lavender
+	neo.rounded_rect(scene, bar, header_fill, max(0, t.radius - t.border))
+	// Square off the bottom corners of the header strip and draw the ink divider.
+	square_h := min(t.radius, bar.h / 2)
+	neo.rounded_rect(scene, {bar.x, bar.y + bar.h - square_h, bar.w, square_h}, header_fill, 0)
+	neo.rounded_rect(scene, {card.x, card.y + PANEL_HEADER_HEIGHT - t.border, card.w, t.border}, t.outline, 0)
+
+	btn_h := f32(28)
+	btn_y := bar.y + (bar.h - btn_h) / 2
+	gap := f32(6)
+	right := bar.x + bar.w - PANEL_PADDING_X
+
+	if show_controls {
 		if mode == .Popover {
-			// The sparkline column reserves space for the series drawn after
-			// the clay commands; only group rows carry one.
-			hw_clay.open_element(ctx, hw_clay.id_indexed("panel-spark", u32(row_index)))
-			hw_clay.configure_element(ctx, {
-				layout = {
-					sizing          = {hw_clay.fixed(PANEL_SPARK_WIDTH), hw_clay.grow()},
-					child_alignment = {x = .Center, y = .Center},
-				},
-			})
-			hw_clay.pop_element(ctx)
+			settings_w := f32(78)
+			right -= settings_w
+			neo.button(scene, neo.Id(Panel_Control_Id.Settings), {right, btn_y, settings_w, btn_h}, "Settings", t.peach, fit = true)
+			right -= gap
+
+			max_w := f32(82)
+			right -= max_w
+			neo.button(scene, neo.Id(Panel_Control_Id.Maximize), {right, btn_y, max_w, btn_h}, "Maximize", t.blue, fit = true)
+			right -= gap
+		} else {
+			restore_w := f32(76)
+			right -= restore_w
+			neo.button(scene, neo.Id(Panel_Control_Id.Restore), {right, btn_y, restore_w, btn_h}, "Restore", t.blue, fit = true)
+			right -= gap
 		}
+
+		dock_w := f32(70)
+		right -= dock_w
+		dock_label := "Docked" if panel_docked else "Dock"
+		neo.toggle_button(scene, neo.Id(Panel_Control_Id.Dock), {right, btn_y, dock_w, btn_h}, dock_label, panel_docked)
+		right -= gap
+
+		sort_w := f32(56)
+		right -= sort_w
+		neo.button(scene, neo.Id(Panel_Control_Id.Sort), {right, btn_y, sort_w, btn_h}, "Sort", t.paper, fit = true)
+		right -= gap
+
+		copy_w := f32(58)
+		right -= copy_w
+		neo.button(scene, neo.Id(Panel_Control_Id.Copy), {right, btn_y, copy_w, btn_h}, "Copy", t.paper, fit = true)
+		right -= gap
 	}
-	if stats.window_memory {
-		panel_push_text(
-			ctx,
-			row.window_memory,
-			FONT_BODY,
-			palette.text,
-			{hw_clay.fixed(PANEL_STAT_WINDOW_MEMORY_WIDTH), hw_clay.grow()},
-			.Right,
-		)
+
+	title_rect := neo.Rect{bar.x + PANEL_PADDING_X, bar.y, max(40, right - (bar.x + PANEL_PADDING_X)), bar.h}
+	neo.label(scene, title_rect, title, 14, t.ink, .Bold, .Left, fit = true)
+}
+
+panel_draw_monitor_view :: proc(
+	scene: ^neo.Scene,
+	card: neo.Rect,
+	rows: []Ui_Row,
+	mode: Panel_Mode,
+	now_s: f64,
+) {
+	t := scene.theme
+	stats := panel_stats()
+	panel_draw_header_bar(scene, card, panel_header_title(rows), mode, show_controls = true)
+
+	// Column labels strip right under the header bar.
+	labels_y := card.y + PANEL_HEADER_HEIGHT + 4
+	list_bounds := neo.Rect{
+		card.x + PANEL_PADDING_X,
+		labels_y + PANEL_LABELS_HEIGHT + 4,
+		max(44, card.w - PANEL_PADDING_X * 2),
+		max(44, card.y + card.h - (labels_y + PANEL_LABELS_HEIGHT + 4) - PANEL_PADDING_Y),
 	}
-	hw_clay.pop_element(ctx)
-}
 
-// ---------------------------------------------------------------- maximized
+	content_height := panel_measure_list_height(rows, mode)
+	neo.scroll_area_layout(scene, &panel.scroll, list_bounds, {list_bounds.w, content_height}, scrollbars = .Auto)
 
-// panel_chart_column_width is a third of the panel's content width.
-panel_chart_column_width :: proc(panel_width: f32) -> f32 {
-	return (panel_width - f32(PANEL_PADDING_HORIZONTAL) * 2) / 3
-}
-
-// panel_block_rows is how many rows tall a group's block is: its own rows, at
-// least PANEL_CHART_MIN_ROWS so the chart has room.
-panel_block_rows :: proc(row_count: int) -> int {
-	return max(PANEL_CHART_MIN_ROWS, row_count)
-}
-
-// panel_window_text names a history window on the chart's time axis: the series
-// runs from this far back to now.
-panel_window_text :: proc(seconds: f64) -> string {
-	switch {
-	case seconds >= 3600:
-		return fmt.tprintf("%.0fh", seconds / 3600)
-	case seconds >= 60:
-		return fmt.tprintf("%.0fm", seconds / 60)
-	case:
-		return fmt.tprintf("%.0fs", seconds)
+	// Draw labels aligned to the scroll viewport width (so labels line up with
+	// rows even when the vertical scrollbar gutter is visible).
+	labels_strip := neo.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, PANEL_LABELS_HEIGHT}
+	neo.rounded_rect(scene, labels_strip, t.track, 6, t.outline, 1)
+	if mode == .Maximized {
+		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS)
+		row_labels_rect := neo.Rect{sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h}
+		panel_draw_stat_labels(scene, row_labels_rect, stats, show_spark = false)
+		neo.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, "CPU / Memory trend", 11, t.muted, .Semibold, .Center)
+	} else {
+		inner_labels := neo.Rect{labels_strip.x + 6, labels_strip.y, max(1, labels_strip.w - 12), labels_strip.h}
+		panel_draw_stat_labels(scene, inner_labels, stats, show_spark = true)
 	}
-}
 
-panel_window_seconds :: proc() -> f64 {
-	if ui_state.snapshot != nil {
-		return ui_state.snapshot.config.window_seconds
+	// Scrollable body.
+	neo.scroll_area_surface(scene, &panel.scroll, LIST_SCROLL_IDS, "Process list", now_s = now_s)
+	neo.begin_clip(scene, panel.scroll.viewport)
+	if mode == .Maximized {
+		panel_draw_maximized_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats)
+	} else {
+		panel_draw_popover_rows(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats)
 	}
-	return 600
+	neo.end_clip(scene)
 }
 
-// panel_build_maximized_list builds the dashboard: the header row, then one
-// block per group.
-panel_build_maximized_list :: proc(ctx: ^hw_clay.Context, rows: []Ui_Row, palette: Panel_Palette) {
-	hw_clay.open_element(ctx, hw_clay.id("panel-list"))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing           = {hw_clay.grow(), hw_clay.grow()},
-			layout_direction = .Top_To_Bottom,
-			child_gap        = PANEL_ROW_GAP,
-		},
-		clip = {vertical = true, child_offset = hw_clay.get_scroll_offset(ctx)},
-	})
-
+panel_measure_list_height :: proc(rows: []Ui_Row, mode: Panel_Mode) -> f32 {
+	if mode == .Popover {
+		count := 0
+		for row in rows {
+			if row.kind != .Header {
+				count += 1
+			}
+		}
+		return max(PANEL_ROW_HEIGHT, f32(count) * (PANEL_ROW_HEIGHT + 2))
+	}
+	// Maximized mode: sum of group block cards.
+	total: f32 = 0
 	index := 0
+	blocks := 0
 	for index < len(rows) {
-		if rows[index].kind == .Header {
-			panel_push_list_header(ctx, rows[index], palette, .Maximized)
-			panel_push_list_labels(ctx, palette, .Maximized)
+		if rows[index].kind != .Group {
 			index += 1
 			continue
 		}
-		if rows[index].kind != .Group {
-			index += 1 // notes and processes belong to a group's block
-			continue
-		}
-		// A group owns the rows that follow it until the next group or header.
 		end := index + 1
 		for end < len(rows) && rows[end].kind != .Group && rows[end].kind != .Header {
 			end += 1
 		}
-		panel_push_group_block(ctx, rows[index:end], index, palette)
+		block_rows := panel_block_rows(end - index)
+		if blocks > 0 {
+			total += PANEL_BLOCK_GAP
+		}
+		total += f32(block_rows) * PANEL_ROW_HEIGHT + PANEL_BLOCK_PADDING * 2
+		blocks += 1
 		index = end
 	}
-
-	hw_clay.pop_element(ctx) // list
+	return max(PANEL_ROW_HEIGHT, total)
 }
 
-// panel_push_group_block pushes one group's block: its rows in the text column
-// and its chart spanning the block in the chart column.
-panel_push_group_block :: proc(
-	ctx: ^hw_clay.Context,
-	group_rows: []Ui_Row,
-	row_index: int,
-	palette: Panel_Palette,
+panel_draw_stat_labels :: proc(scene: ^neo.Scene, bounds: neo.Rect, stats: Stat_Selection, show_spark: bool) {
+	t := scene.theme
+	cols := panel_compute_columns(bounds, stats, show_spark)
+	window := panel_window_text(panel_window_seconds())
+	neo.label(scene, cols.rank, "#", 11, t.muted, .Semibold, .Right)
+	neo.label(scene, cols.name, "Process", 11, t.muted, .Semibold, .Left)
+	if stats.cpu {
+		neo.label(scene, cols.cpu, "CPU", 11, t.muted, .Semibold, .Right)
+	}
+	if stats.gpu {
+		neo.label(scene, cols.gpu, "GPU", 11, t.muted, .Semibold, .Right)
+	}
+	if stats.memory {
+		neo.label(scene, cols.memory, "Memory", 11, t.muted, .Semibold, .Right)
+	}
+	if stats.window_cpu {
+		neo.label(scene, cols.window_cpu, fmt.tprintf("%s CPU", window), 11, t.muted, .Semibold, .Right, fit = true)
+		if show_spark {
+			neo.label(scene, cols.spark, "Trend", 11, t.muted, .Semibold, .Center)
+		}
+	}
+	if stats.window_memory {
+		neo.label(scene, cols.window_memory, "Mem change", 11, t.muted, .Semibold, .Right, fit = true)
+	}
+}
+
+panel_rank_row_fill :: proc(row: Ui_Row, t: neo.Theme) -> (fill: neo.Color, has_fill: bool, border: f32) {
+	if row.kind != .Group {
+		return {}, false, 0
+	}
+	switch row.rank {
+	case 1:
+		return t.danger, true, 1.2
+	case 2, 3, 4:
+		return t.warning, true, 1.2
+	case:
+		return t.paper, true, 1.0
+	}
+}
+
+panel_rank_text_color :: proc(row: Ui_Row, t: neo.Theme) -> neo.Color {
+	switch row.rank {
+	case 1:
+		return t.invalid
+	case 2, 3, 4:
+		return t.ink
+	case:
+		return t.muted
+	}
+}
+
+panel_draw_popover_rows :: proc(
+	scene: ^neo.Scene,
+	viewport: neo.Rect,
+	scroll_y: f32,
+	rows: []Ui_Row,
+	stats: Stat_Selection,
 ) {
-	block_rows := panel_block_rows(len(group_rows))
-	block_height := f32(block_rows) * PANEL_ROW_HEIGHT
-	group_row := group_rows[0]
-
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-block", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing           = {hw_clay.grow(), hw_clay.fixed(block_height)},
-			layout_direction = .Left_To_Right,
-			child_gap        = PANEL_CHART_GAP,
-		},
-	})
-
-	// The text column: the group's rows, then blank rows that pad the block to
-	// the chart's minimum height.
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-block-rows", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {sizing = {hw_clay.grow(), hw_clay.grow()}, layout_direction = .Top_To_Bottom},
-	})
-	for row, offset in group_rows {
-		panel_push_data_row(ctx, row, row_index + offset, palette, .Maximized)
+	y := viewport.y - scroll_y
+	stride := PANEL_ROW_HEIGHT + 2
+	for row in rows {
+		if row.kind == .Header {
+			continue
+		}
+		row_rect := neo.Rect{viewport.x, y, viewport.w, PANEL_ROW_HEIGHT}
+		y += stride
+		if row_rect.y + row_rect.h < viewport.y || row_rect.y > viewport.y + viewport.h {
+			continue
+		}
+		panel_draw_data_row(scene, row_rect, row, stats, show_spark = true)
 	}
-	for offset in len(group_rows)..<block_rows {
-		panel_push_blank_row(ctx, row_index + offset)
-	}
-	hw_clay.pop_element(ctx) // text column
-
-	panel_push_chart_columns(ctx, group_row, row_index, block_height, palette)
-	hw_clay.pop_element(ctx) // block
 }
 
-// panel_push_blank_row keeps the text column aligned with the chart when a block
-// has fewer rows than its minimum.
-panel_push_blank_row :: proc(ctx: ^hw_clay.Context, row_index: int) {
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-block-blank", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {sizing = {hw_clay.grow(), hw_clay.fixed(PANEL_ROW_HEIGHT)}},
-	})
-	hw_clay.pop_element(ctx)
-}
-
-// panel_push_chart_column pushes one group's chart: the series area with its
-// value labels, and the time axis under it. panel_draw_charts draws the series
-// into the area after the clay commands.
-panel_push_chart_columns :: proc(
-	ctx: ^hw_clay.Context,
+panel_draw_data_row :: proc(
+	scene: ^neo.Scene,
+	row_rect: neo.Rect,
 	row: Ui_Row,
-	row_index: int,
-	block_height: f32,
-	palette: Panel_Palette,
+	stats: Stat_Selection,
+	show_spark: bool,
 ) {
-	body_height := block_height - PANEL_CHART_AXIS_HEIGHT
-	half := body_height / 2
-
-	// The label column: one cell per series band, aligned with the chart beside
-	// it, then a spacer that lines up with the chart's axis.
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-chart-labels", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing           = {hw_clay.fixed(PANEL_CHART_LABEL_WIDTH), hw_clay.grow()},
-			layout_direction = .Top_To_Bottom,
-		},
-	})
-	panel_push_chart_label(
-		ctx,
-		hw_clay.id_indexed("panel-chart-label-cpu", u32(row_index)),
-		panel_chart_cpu_text(row),
-		panel_chart_peak_cpu_text(row),
-		half,
-		palette,
-	)
-	panel_push_chart_label(
-		ctx,
-		hw_clay.id_indexed("panel-chart-label-memory", u32(row_index)),
-		panel_chart_memory_text(row),
-		panel_chart_peak_memory_text(row),
-		half,
-		palette,
-	)
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-chart-label-axis", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {sizing = {hw_clay.grow(), hw_clay.fixed(PANEL_CHART_AXIS_HEIGHT)}},
-	})
-	hw_clay.pop_element(ctx)
-	hw_clay.pop_element(ctx) // label column
-
-	// The chart: the series area, then the time axis under it.
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-chart-column", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing           = {hw_clay.fixed(panel_chart_column_width(panel.width)), hw_clay.grow()},
-			layout_direction = .Top_To_Bottom,
-		},
-	})
-
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-chart", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {sizing = {hw_clay.grow(), hw_clay.grow()}},
-	})
-	hw_clay.pop_element(ctx) // series area
-
-	hw_clay.open_element(ctx, hw_clay.id_indexed("panel-chart-axis", u32(row_index)))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing           = {hw_clay.grow(), hw_clay.fixed(PANEL_CHART_AXIS_HEIGHT)},
-			layout_direction = .Left_To_Right,
-		},
-	})
-	panel_push_text(
-		ctx,
-		panel_window_text(panel_window_seconds()),
-		FONT_BODY,
-		palette.secondary,
-		{hw_clay.grow(), hw_clay.grow()},
-		.Left,
-	)
-	panel_push_text(ctx, "now", FONT_BODY, palette.secondary, {hw_clay.grow(), hw_clay.grow()}, .Right)
-	hw_clay.pop_element(ctx) // axis
-
-	hw_clay.pop_element(ctx) // chart column
-}
-
-// panel_push_chart_label pushes one label cell: the current value and the peak
-// of one series, right-aligned beside the chart and vertically centered in the
-// band that series occupies.
-panel_push_chart_label :: proc(
-	ctx: ^hw_clay.Context,
-	id: hw_clay.Element_Id,
-	value, peak: string,
-	height: f32,
-	palette: Panel_Palette,
-) {
-	hw_clay.open_element(ctx, id)
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.grow(), hw_clay.fixed(height)},
-			child_alignment = {x = .Right, y = .Center},
-			child_gap       = 6,
-		},
-		clip = {horizontal = true},
-	})
-	panel_push_text(ctx, value, FONT_BODY, palette.text, {hw_clay.fit(), hw_clay.grow()}, .Right)
-	if peak != "" {
-		panel_push_text(ctx, peak, FONT_BODY, palette.secondary, {hw_clay.fit(), hw_clay.grow()}, .Right)
+	t := scene.theme
+	if fill, has_fill, border := panel_rank_row_fill(row, t); has_fill {
+		neo.rounded_rect(scene, row_rect, fill, 6, t.outline, border)
 	}
-	hw_clay.pop_element(ctx)
+	inner := neo.Rect{row_rect.x + 6, row_rect.y, max(1, row_rect.w - 12), row_rect.h}
+	cols := panel_compute_columns(inner, stats, show_spark)
+
+	rank_color := panel_rank_text_color(row, t)
+	if row.kind == .Group && row.rank > 0 {
+		neo.label(scene, cols.rank, fmt.tprintf("%d", row.rank), PANEL_FONT_SIZE, rank_color, .Bold, .Right)
+	}
+
+	name_rect := cols.name
+	if row.kind == .Process {
+		proc_rank := neo.Rect{name_rect.x, name_rect.y, min(PANEL_PROCESS_RANK_WIDTH, name_rect.w), name_rect.h}
+		neo.label(scene, proc_rank, panel_process_rank_text(row.rank), PANEL_FONT_SIZE, rank_color, .Mono, .Right)
+		shift := proc_rank.w + PANEL_ROW_GAP
+		name_rect = {name_rect.x + shift, name_rect.y, max(8, name_rect.w - shift), name_rect.h}
+	}
+
+	name_color := t.muted if row.kind == .Note else t.ink
+	name_weight := neo.Weight.Semibold if row.kind == .Group else .Regular
+	neo.label(scene, name_rect, row.name, PANEL_FONT_SIZE, name_color, name_weight, .Left)
+
+	if stats.cpu && row.cpu != "" {
+		neo.label(scene, cols.cpu, row.cpu, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+	}
+	if stats.gpu && row.gpu != "" {
+		neo.label(scene, cols.gpu, row.gpu, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+	}
+	if stats.memory && row.memory != "" {
+		neo.label(scene, cols.memory, row.memory, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+	}
+	if stats.window_cpu {
+		if row.window_cpu != "" {
+			neo.label(scene, cols.window_cpu, row.window_cpu, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+		}
+		if show_spark && len(row.spark) >= 2 {
+			spark_box := neo.Rect{cols.spark.x, cols.spark.y + 3, cols.spark.w, max(4, cols.spark.h - 6)}
+			neo.rounded_rect(scene, spark_box, t.track, 4)
+			panel_draw_series(scene, {spark_box.x + 2, spark_box.y + 2, max(1, spark_box.w - 4), max(2, spark_box.h - 4)}, row.spark, t.focus, PANEL_SPARK_MAX_POINTS, show_baseline = false, show_peak_dot = false)
+		}
+	}
+	if stats.window_memory && row.window_memory != "" {
+		neo.label(scene, cols.window_memory, row.window_memory, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+	}
 }
 
-// panel_chart_cpu_text is a chart's CPU label: the current value at the right
-// edge of the window.
+// --------------------------------------------------------------- maximized dashboard
+
+panel_draw_maximized_blocks :: proc(
+	scene: ^neo.Scene,
+	viewport: neo.Rect,
+	scroll_y: f32,
+	rows: []Ui_Row,
+	stats: Stat_Selection,
+) {
+	t := scene.theme
+	y := viewport.y - scroll_y
+	index := 0
+	for index < len(rows) {
+		if rows[index].kind != .Group {
+			index += 1
+			continue
+		}
+		end := index + 1
+		for end < len(rows) && rows[end].kind != .Group && rows[end].kind != .Header {
+			end += 1
+		}
+		group_rows := rows[index:end]
+		block := panel_compute_block_layout(viewport.x, y, viewport.w, len(group_rows))
+		y += block.card.h + PANEL_BLOCK_GAP
+		index = end
+
+		if block.card.y + block.card.h < viewport.y || block.card.y > viewport.y + viewport.h {
+			continue
+		}
+
+		// Neobrutalist card for the group block.
+		neo.panel(scene, block.card, t.paper, raised = false)
+
+		// Left column: group and process rows.
+		for row, offset in group_rows {
+			row_rect := neo.Rect{
+				block.rows_col.x,
+				block.rows_col.y + f32(offset) * PANEL_ROW_HEIGHT,
+				block.rows_col.w,
+				PANEL_ROW_HEIGHT,
+			}
+			panel_draw_data_row(scene, row_rect, row, stats, show_spark = false)
+		}
+
+		group_row := group_rows[0]
+		// Middle column: CPU and Memory current + peak labels.
+		panel_draw_chart_label(scene, block.label_cpu, panel_chart_cpu_text(group_row), panel_chart_peak_cpu_text(group_row))
+		panel_draw_chart_label(scene, block.label_mem, panel_chart_memory_text(group_row), panel_chart_peak_memory_text(group_row))
+
+		// Right column: chart surface + two series bands + time axis.
+		neo.rounded_rect(scene, block.chart_body, t.track, 6, t.outline, 1)
+		half_h := block.chart_body.h / 2
+		cpu_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + 3, max(1, block.chart_body.w - 8), max(2, half_h - 4)}
+		mem_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + half_h + 2, max(1, block.chart_body.w - 8), max(2, half_h - 5)}
+		panel_draw_series(scene, cpu_band, group_row.spark, t.ink, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
+		panel_draw_series(scene, mem_band, group_row.spark_memory, t.focus, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
+
+		neo.label(scene, block.chart_axis, panel_window_text(panel_window_seconds()), 11, t.muted, .Mono, .Left)
+		neo.label(scene, block.chart_axis, "now", 11, t.muted, .Mono, .Right)
+	}
+}
+
+panel_draw_chart_label :: proc(scene: ^neo.Scene, bounds: neo.Rect, value, peak: string) {
+	t := scene.theme
+	text := fmt.tprintf("%s  %s", value, peak) if peak != "" else value
+	neo.label(scene, bounds, text, 11, t.ink, .Mono, .Right, fit = true)
+}
+
 panel_chart_cpu_text :: proc(row: Ui_Row) -> string {
 	if len(row.spark) == 0 {
 		return "CPU -"
 	}
-	return fmt.tprintf("CPU %s", percent_text(f64(row.spark[len(row.spark)-1])))
+	return fmt.tprintf("CPU %s", percent_text(f64(row.spark[len(row.spark) - 1])))
 }
 
 panel_chart_memory_text :: proc(row: Ui_Row) -> string {
 	if len(row.spark_memory) == 0 {
 		return "MEM -"
 	}
-	return fmt.tprintf("MEM %s", format_bytes(u64(row.spark_memory[len(row.spark_memory)-1])))
+	return fmt.tprintf("MEM %s", format_bytes(u64(row.spark_memory[len(row.spark_memory) - 1])))
 }
 
-// panel_chart_peak_cpu_text is the CPU peak marker's value; the dot on the
-// series marks where it happened.
 panel_chart_peak_cpu_text :: proc(row: Ui_Row) -> string {
 	if row.cpu_peak <= 0 {
 		return ""
@@ -1275,390 +1040,210 @@ panel_chart_peak_memory_text :: proc(row: Ui_Row) -> string {
 	return fmt.tprintf("peak %s", format_bytes(row.memory_peak))
 }
 
-panel_row_style :: proc(row: Ui_Row, palette: Panel_Palette) -> (font: ui.Font_Handle, color: hw_clay.Color) {
-	// The list is deliberately all-regular: hierarchy comes from indentation,
-	// the rank column, and the rank highlights, not from weight.
-	switch row.kind {
-	case .Note:
-		return FONT_BODY, palette.secondary
-	case .Header, .Group, .Process:
-		return FONT_BODY, palette.text
+// panel_downsample_series reduces a series to at most max_points buckets using
+// max-pooling so spikes and peak positions are preserved while keeping draw
+// command counts bounded well below neo.MAX_DRAWS.
+panel_downsample_series :: proc(series: []f32, out: []f32) -> []f32 {
+	if len(series) == 0 || len(out) == 0 {
+		return nil
 	}
-	return FONT_BODY, palette.text
-}
-
-// panel_push_text pushes one text element inside a sized wrapper. The name
-// column grows; the fixed-width stat columns pass .Right as the wrapper's
-// child alignment so values line up vertically across rows. Text elements
-// always size to their content, so the wrapper carries the width and
-// alignment. A clipped wrapper ignores its children's minimum widths and can
-// shrink, which is what lets the growing name column yield space to the stats.
-panel_push_text :: proc(
-	ctx: ^hw_clay.Context,
-	text: string,
-	font: ui.Font_Handle,
-	color: hw_clay.Color,
-	sizing: hw_clay.Sizing,
-	alignment: hw_clay.Alignment_X,
-	clip_horizontal := false,
-	id: hw_clay.Element_Id = {},
-) {
-	hw_clay.open_element(ctx, id)
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = sizing,
-			child_alignment = {x = alignment, y = .Center},
-		},
-		clip   = {horizontal = clip_horizontal},
-	})
-	hw_clay.push_text(ctx, text, {
-		font_id   = u16(font),
-		font_size = PANEL_FONT_SIZE,
-		color     = color,
-		wrap_mode = .None,
-	})
-	hw_clay.pop_element(ctx)
-}
-
-// ---------------------------------------------------------------- settings
-
-// panel_settings_resized sizes the panel for the modal content and redraws.
-panel_settings_resized :: proc() {
-	panel_sized_for = .Settings
-	panel_set_size(PANEL_WIDTH, panel_settings_height())
-	panel_draw()
-}
-
-panel_settings_field_element :: proc(field: Settings_Field) -> hw_clay.Element_Id {
-	return field == .Window ? hw_clay.id("settings-window") : hw_clay.id("settings-interval")
-}
-
-panel_settings_row_open :: proc(ctx: ^hw_clay.Context, index: int) {
-	hw_clay.open_element(ctx, hw_clay.id_indexed("settings-row", u32(index)))
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.grow(), hw_clay.fixed(PANEL_ROW_HEIGHT)},
-			child_alignment = {y = .Center},
-			child_gap       = 8,
-		},
-	})
-}
-
-// panel_hovered reports whether the pointer is over this element in the
-// previous frame's layout. Hover styling needs a redraw on pointer moves, which
-// panel_pointer_update schedules.
-panel_hovered :: proc(id: hw_clay.Element_Id) -> bool {
-	for over in hw_clay.get_pointer_over_ids(&panel.clay) {
-		if over == id {
-			return true
+	if len(series) <= len(out) {
+		copy(out[:len(series)], series)
+		return out[:len(series)]
+	}
+	count := len(out)
+	for i in 0 ..< count {
+		start := i * len(series) / count
+		end := (i + 1) * len(series) / count
+		if end <= start {
+			end = start + 1
 		}
+		if end > len(series) {
+			end = len(series)
+		}
+		bucket_max := series[start]
+		for j in start + 1 ..< end {
+			bucket_max = max(bucket_max, series[j])
+		}
+		out[i] = bucket_max
 	}
-	return false
+	return out[:count]
 }
 
-// panel_push_field pushes one editable value. It is flat like the buttons: no
-// box and no border. The value is dimmed until the field is focused or hovered,
-// and the caret marks the insertion point.
-panel_push_field :: proc(
-	ctx: ^hw_clay.Context,
-	id: hw_clay.Element_Id,
-	text: string,
-	focused: bool,
-	palette: Panel_Palette,
+panel_draw_series :: proc(
+	scene: ^neo.Scene,
+	bounds: neo.Rect,
+	series: []f32,
+	color: neo.Color,
+	max_points: int,
+	show_baseline: bool,
+	show_peak_dot: bool,
 ) {
-	hovered := panel_hovered(id)
-	hw_clay.open_element(ctx, id)
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.fixed(SETTINGS_FIELD_WIDTH), hw_clay.grow()},
-			child_alignment = {x = .Left, y = .Center},
-			padding         = {left = 4, right = 4},
-		},
-	})
-	hw_clay.push_text(ctx, text, {
-		font_id   = u16(FONT_BODY),
-		font_size = PANEL_FONT_SIZE,
-		color     = focused || hovered ? palette.text : palette.secondary,
-		wrap_mode = .None,
-	})
-	hw_clay.pop_element(ctx)
-}
-
-// panel_push_checkbox pushes a full-row toggle: label, then a bracketed mark.
-// The row carries the id, so the whole line is clickable; hovering swaps the
-// mark's colors like a button.
-panel_push_checkbox :: proc(
-	ctx: ^hw_clay.Context,
-	id: hw_clay.Element_Id,
-	label: string,
-	checked: bool,
-	palette: Panel_Palette,
-) {
-	hovered := panel_hovered(id)
-	hw_clay.open_element(ctx, id)
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.grow(), hw_clay.grow()},
-			child_alignment = {y = .Center},
-			child_gap       = PANEL_ROW_GAP,
-		},
-	})
-	panel_push_text(ctx, label, FONT_BODY, palette.text, {hw_clay.grow(), hw_clay.grow()}, .Left)
-	hw_clay.open_element(ctx)
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.fit(), hw_clay.fit()},
-			child_alignment = {x = .Right, y = .Center},
-		},
-		background_color = hovered ? palette.text : hw_clay.Color{},
-	})
-	hw_clay.push_text(ctx, checked ? "[✓]" : "[ ]", {
-		font_id   = u16(FONT_BODY),
-		font_size = PANEL_FONT_SIZE,
-		color     = hovered ? palette.background : palette.text,
-		wrap_mode = .None,
-	})
-	hw_clay.pop_element(ctx)
-	hw_clay.pop_element(ctx)
-}
-
-// panel_push_button pushes a bracketed text button: no box, no padding, no
-// rounding — just the text — and on hover the text and background colors swap
-// in a rectangle that hugs the glyphs.
-panel_push_button :: proc(
-	ctx: ^hw_clay.Context,
-	id: hw_clay.Element_Id,
-	label: string,
-	palette: Panel_Palette,
-	selected := false,
-) {
-	// A selected button stays inverted, so the active choice reads like the
-	// current segment of a segmented control.
-	inverted := panel_hovered(id) || selected
-	hw_clay.open_element(ctx, id)
-	hw_clay.configure_element(ctx, {
-		layout = {
-			sizing          = {hw_clay.fit(), hw_clay.fit()},
-			child_alignment = {x = .Center, y = .Center},
-		},
-		background_color = inverted ? palette.text : hw_clay.Color{},
-	})
-	hw_clay.push_text(ctx, fmt.tprintf("[%s]", label), {
-		font_id   = u16(FONT_BODY),
-		font_size = PANEL_FONT_SIZE,
-		color     = inverted ? palette.background : palette.text,
-		wrap_mode = .None,
-	})
-	hw_clay.pop_element(ctx)
-}
-
-// panel_settings_rows builds the modal content inside the already open root.
-panel_settings_rows :: proc(ctx: ^hw_clay.Context, palette: Panel_Palette) {
-	row_index := 0
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_text(ctx, "Settings", FONT_BOLD, palette.text, {hw_clay.grow(), hw_clay.grow()}, .Left)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_text(ctx, "History window (minutes)", FONT_BODY, palette.text, {hw_clay.grow(), hw_clay.grow()}, .Left)
-	panel_push_field(
-		ctx,
-		hw_clay.id("settings-window"),
-		settings.texts[.Window],
-		settings.editing.active_field == settings_field_id(.Window),
-		palette,
-	)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_text(ctx, "Sample interval (seconds)", FONT_BODY, palette.text, {hw_clay.grow(), hw_clay.grow()}, .Left)
-	panel_push_field(
-		ctx,
-		hw_clay.id("settings-interval"),
-		settings.texts[.Interval],
-		settings.editing.active_field == settings_field_id(.Interval),
-		palette,
-	)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_text(ctx, "Theme", FONT_BODY, palette.text, {hw_clay.grow(), hw_clay.grow()}, .Left)
-	panel_push_button(ctx, hw_clay.id("theme-system"), "System", palette, settings.draft.theme == .System)
-	panel_push_button(ctx, hw_clay.id("theme-light"), "Light", palette, settings.draft.theme == .Light)
-	panel_push_button(ctx, hw_clay.id("theme-dark"), "Dark", palette, settings.draft.theme == .Dark)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_text(ctx, "Columns", FONT_BODY, palette.secondary, {hw_clay.grow(), hw_clay.grow()}, .Left)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_checkbox(ctx, hw_clay.id("check-cpu"), "CPU", settings.draft.show_cpu, palette)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_checkbox(ctx, hw_clay.id("check-gpu"), "GPU", settings.draft.show_gpu, palette)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_checkbox(ctx, hw_clay.id("check-memory"), "Memory", settings.draft.show_memory, palette)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_checkbox(
-		ctx,
-		hw_clay.id("check-window-cpu"),
-		"10-minute CPU average",
-		settings.draft.show_window_cpu,
-		palette,
-	)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	panel_push_checkbox(
-		ctx,
-		hw_clay.id("check-window-memory"),
-		"10-minute memory change",
-		settings.draft.show_window_memory,
-		palette,
-	)
-	hw_clay.pop_element(ctx)
-	row_index += 1
-
-	panel_settings_row_open(ctx, row_index)
-	message_color := settings.message_is_error ? palette.error : palette.secondary
-	panel_push_text(ctx, settings.message, FONT_BODY, message_color, {hw_clay.grow(), hw_clay.grow()}, .Left)
-	panel_push_button(ctx, hw_clay.id("settings-cancel"), "Cancel", palette)
-	panel_push_button(ctx, hw_clay.id("settings-save"), "Save", palette)
-	hw_clay.pop_element(ctx)
-}
-
-// panel_pointer_position reports the pointer in clay coordinates; before the
-// pointer has been seen, it is parked off panel so nothing is hovered.
-panel_pointer_position :: proc() -> hw_clay.Vector2 {
-	if !panel_window.pointer_valid {
-		return {-1, -1}
-	}
-	return {panel_window.pointer.x, panel_window.pointer.y}
-}
-
-// panel_handle_click resolves a mouse-up against the previous frame's layout,
-// which is what the user saw when they pressed.
-// panel_click handles the ids both trees share: the header buttons and the mode
-// switch. It returns true when the id was consumed.
-panel_click :: proc(id: hw_clay.Element_Id) -> bool {
-	if id == hw_clay.id("panel-copy") {
-		ui_copy_diagnostics()
-		return true
-	}
-	if id == hw_clay.id("panel-sort") {
-		ui_sort_now()
-		panel_mark_dirty()
-		return true
-	}
-	if id == hw_clay.id("panel-maximize") {
-		panel_begin_mode_switch(.Maximized)
-		return true
-	}
-	if id == hw_clay.id("panel-restore") {
-		panel_begin_mode_switch(.Popover)
-		return true
-	}
-	return false
-}
-
-// panel_handle_click resolves a mouse-up against the previous frame's layout,
-// which is what the user saw when they pressed.
-panel_handle_click :: proc() {
-	if !panel_window.visible {
+	if len(series) < 2 || bounds.w <= 1 || bounds.h <= 2 {
 		return
 	}
-	for id in hw_clay.get_pointer_over_ids(&panel.clay) {
-		if settings_click(id) {
-			return
+	t := scene.theme
+	if show_baseline {
+		neo.rounded_rect(scene, {bounds.x, bounds.y + bounds.h - 1, bounds.w, 1}, neo.with_opacity(t.outline, 0.25), 0)
+	}
+	buf: [PANEL_CHART_MAX_POINTS]f32
+	cap_points := min(max_points, len(buf))
+	sampled := panel_downsample_series(series, buf[:cap_points])
+	if len(sampled) < 2 {
+		return
+	}
+	peak: f32
+	peak_index := 0
+	for value, index in sampled {
+		if value > peak {
+			peak = value
+			peak_index = index
 		}
-		if id == hw_clay.id("settings-gear") {
-			settings_open()
-			return
+	}
+	if peak <= 0 {
+		return
+	}
+	scale := (bounds.h - 2) / peak
+	prev := neo.Point{bounds.x, bounds.y + bounds.h - 1 - sampled[0] * scale}
+	for index in 1 ..< len(sampled) {
+		x := bounds.x + bounds.w * f32(index) / f32(len(sampled) - 1)
+		y := bounds.y + bounds.h - 1 - sampled[index] * scale
+		next := neo.Point{x, y}
+		if next != prev {
+			neo.stroke_line(scene, prev, next, color, 1.5)
 		}
-		if panel_click(id) {
-			return
-		}
+		prev = next
+	}
+	if show_peak_dot {
+		dot_x := bounds.x + bounds.w * f32(peak_index) / f32(len(sampled) - 1)
+		dot_y := bounds.y + bounds.h - 1 - sampled[peak_index] * scale
+		neo.rounded_rect(scene, {dot_x - 2.5, dot_y - 2.5, 5, 5}, color, 2.5)
 	}
 }
 
-// panel_draw_settings_caret draws the caret in the focused settings field,
-// after the clay commands, using the field's box and the measured prefix.
-panel_draw_settings_caret :: proc(palette: Panel_Palette) {
-	if !settings.open {
-		return
+// --------------------------------------------------------------- settings modal
+
+panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect) {
+	t := scene.theme
+	panel_draw_header_bar(scene, card, "Settings", .Popover, show_controls = false)
+
+	x := card.x + 16
+	w := max(1, card.w - 32)
+	y := card.y + PANEL_HEADER_HEIGHT + 14
+
+	// History window (minutes)
+	neo.label(scene, {x, y, w - SETTINGS_FIELD_WIDTH - 12, SETTINGS_FIELD_HEIGHT}, "History window (minutes)", 14, t.ink, .Semibold, .Left)
+	panel_draw_settings_field(
+		scene,
+		neo.Id(Panel_Control_Id.Settings_Window),
+		{x + w - SETTINGS_FIELD_WIDTH, y, SETTINGS_FIELD_WIDTH, SETTINGS_FIELD_HEIGHT},
+		"History window (minutes)",
+		.Window,
+	)
+	y += SETTINGS_FIELD_HEIGHT + 10
+
+	// Sample interval (seconds)
+	neo.label(scene, {x, y, w - SETTINGS_FIELD_WIDTH - 12, SETTINGS_FIELD_HEIGHT}, "Sample interval (seconds)", 14, t.ink, .Semibold, .Left)
+	panel_draw_settings_field(
+		scene,
+		neo.Id(Panel_Control_Id.Settings_Interval),
+		{x + w - SETTINGS_FIELD_WIDTH, y, SETTINGS_FIELD_WIDTH, SETTINGS_FIELD_HEIGHT},
+		"Sample interval (seconds)",
+		.Interval,
+	)
+	y += SETTINGS_FIELD_HEIGHT + 14
+
+	// Theme segmented control
+	seg_w := f32(252)
+	neo.label(scene, {x, y, w - seg_w - 12, SETTINGS_SEGMENT_HEIGHT}, "Theme", 14, t.ink, .Semibold, .Left)
+	theme_options := [3]neo.Segment{
+		{id = neo.Id(Panel_Control_Id.Settings_Theme_System), title = "System"},
+		{id = neo.Id(Panel_Control_Id.Settings_Theme_Light), title = "Light"},
+		{id = neo.Id(Panel_Control_Id.Settings_Theme_Dark), title = "Dark"},
 	}
-	field, found := settings_field_for_id(settings.editing.active_field)
-	if !found {
-		return
+	selected_theme_id := neo.Id(Panel_Control_Id.Settings_Theme_System)
+	switch settings.draft.theme {
+	case .System: selected_theme_id = neo.Id(Panel_Control_Id.Settings_Theme_System)
+	case .Light:  selected_theme_id = neo.Id(Panel_Control_Id.Settings_Theme_Light)
+	case .Dark:   selected_theme_id = neo.Id(Panel_Control_Id.Settings_Theme_Dark)
 	}
+	neo.segmented(
+		scene,
+		neo.Id(Panel_Control_Id.Settings_Theme_Group),
+		{x + w - seg_w, y, seg_w, SETTINGS_SEGMENT_HEIGHT},
+		theme_options[:],
+		selected_theme_id,
+		motion = &settings.theme_motion,
+		config = {title = "Theme"},
+	)
+	y += SETTINGS_SEGMENT_HEIGHT + 16
+
+	// Columns section
+	neo.label(scene, {x, y, w, 20}, "Columns", 12, t.muted, .Bold, .Left)
+	y += 24
+
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Cpu), {x, y, w, SETTINGS_CHECK_HEIGHT}, "CPU", settings.draft.show_cpu)
+	y += SETTINGS_CHECK_HEIGHT + 4
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Gpu), {x, y, w, SETTINGS_CHECK_HEIGHT}, "GPU", settings.draft.show_gpu)
+	y += SETTINGS_CHECK_HEIGHT + 4
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Memory), {x, y, w, SETTINGS_CHECK_HEIGHT}, "Memory", settings.draft.show_memory)
+	y += SETTINGS_CHECK_HEIGHT + 4
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Window_Cpu), {x, y, w, SETTINGS_CHECK_HEIGHT}, "10-minute CPU average", settings.draft.show_window_cpu)
+	y += SETTINGS_CHECK_HEIGHT + 4
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Window_Memory), {x, y, w, SETTINGS_CHECK_HEIGHT}, "10-minute memory change", settings.draft.show_window_memory)
+	y += SETTINGS_CHECK_HEIGHT + 16
+
+	// Footer: status message + Cancel / Save buttons
+	save_w := f32(84)
+	cancel_w := f32(84)
+	btn_y := card.y + card.h - SETTINGS_BUTTON_HEIGHT - 14
+	save_rect := neo.Rect{x + w - save_w, btn_y, save_w, SETTINGS_BUTTON_HEIGHT}
+	cancel_rect := neo.Rect{save_rect.x - cancel_w - 8, btn_y, cancel_w, SETTINGS_BUTTON_HEIGHT}
+	msg_rect := neo.Rect{x, btn_y, max(40, cancel_rect.x - x - 12), SETTINGS_BUTTON_HEIGHT}
+	if settings.message != "" {
+		msg_color := t.invalid if settings.message_is_error else t.muted
+		neo.label(scene, msg_rect, settings.message, 13, msg_color, .Semibold, .Left, fit = true)
+	}
+	neo.button(scene, neo.Id(Panel_Control_Id.Settings_Cancel), cancel_rect, "Cancel", t.paper)
+	neo.button(scene, neo.Id(Panel_Control_Id.Settings_Save), save_rect, "Save", t.mint)
+}
+
+panel_draw_settings_field :: proc(
+	scene: ^neo.Scene,
+	id: neo.Id,
+	bounds: neo.Rect,
+	title: string,
+	field: Settings_Field,
+) {
+	t := scene.theme
 	text := settings.texts[field]
-	caret := clamp(settings.editing.caret_byte_offset, 0, len(text))
-	data := hw_clay.get_element_data(&panel.clay, panel_settings_field_element(field))
-	if !data.found {
-		return
-	}
-	box := hw_clay_ui.rect_to_draw(&panel.renderer, data.bounding_box)
-	config := hw_clay.Text_Config{font_id = u16(FONT_BODY), font_size = PANEL_FONT_SIZE}
-	prefix_width := hw_clay_ui.measure_text(text[:caret], &config, &panel.renderer).width
-	draw.solid(
-		&panel.list,
-		{box.x+4+prefix_width, box.y+3, 1, box.h-6},
-		hw_clay_ui.color_to_draw(palette.text),
-	)
-}
+	focused := settings.editing.active_field == settings_field_id(field)
+	neo.text_field_surface(scene, id, bounds, title, invalid = settings.message_is_error, filled = len(text) > 0)
 
-// panel_palette follows the system appearance; the panel is opaque so it does
-// not need a backdrop blur, only a background that matches the current mode.
-panel_palette :: proc() -> Panel_Palette {
-	if panel_is_dark() {
-		return {
-			background  = {24, 24, 26, 255},
-			border      = {255, 255, 255, 28},
-			text        = {235, 235, 240, 255},
-			secondary   = {145, 145, 155, 255},
-			field       = {40, 40, 44, 255},
-			field_focus = {56, 56, 62, 255},
-			error       = {235, 118, 118, 255},
-			rank_red        = {235, 66, 66, 104},
-			rank_red_text   = {255, 148, 148, 255},
-			rank_yellow     = {238, 188, 70, 92},
-			rank_yellow_text = {252, 214, 128, 255},
+	inner := neo.Rect{bounds.x + 10, bounds.y, max(1, bounds.w - 20), bounds.h}
+	if focused {
+		// Draw selection highlight if any, then caret.
+		sel_start, sel_end := text_input.selection_bounds(&settings.editing, text)
+		if sel_end > sel_start {
+			x0 := neo.label_advance(scene, text[:sel_start], 14, .Mono).? or_else 0
+			x1 := neo.label_advance(scene, text[:sel_end], 14, .Mono).? or_else x0
+			neo.rounded_rect(scene, {inner.x + x0, bounds.y + 6, max(2, x1 - x0), bounds.h - 12}, t.blue, 3)
 		}
+		caret := clamp(settings.editing.caret_byte_offset, 0, len(text))
+		caret_x := neo.label_advance(scene, text[:caret], 14, .Mono).? or_else 0
+		neo.rounded_rect(scene, {inner.x + caret_x, bounds.y + 6, 1.5, bounds.h - 12}, t.ink, 0)
 	}
-	return {
-		background  = {250, 250, 252, 255},
-		border      = {0, 0, 0, 24},
-		text        = {30, 30, 34, 255},
-		secondary   = {105, 105, 115, 255},
-		field       = {236, 236, 240, 255},
-		field_focus = {224, 224, 230, 255},
-		error       = {190, 60, 60, 255},
-		rank_red        = {218, 48, 48, 96},
-		rank_red_text   = {168, 20, 20, 255},
-		rank_yellow     = {230, 172, 36, 104},
-		rank_yellow_text = {134, 94, 0, 255},
+	if text != "" {
+		neo.label(scene, inner, text, 14, t.ink, .Mono, .Left)
 	}
 }
 
-// panel_theme is the theme the panel draws with: the settings draft while the
-// modal is open, so picking one previews at once, and the running config
-// otherwise.
+// --------------------------------------------------------------- theme
+
+panel_theme_for :: proc(dark: bool) -> neo.Theme {
+	return neo.dark_theme() if dark else neo.default_theme()
+}
+
 panel_theme :: proc() -> Theme {
 	if settings.open {
 		return settings.draft.theme
@@ -1669,7 +1254,6 @@ panel_theme :: proc() -> Theme {
 	return .System
 }
 
-// theme_is_dark resolves a theme against the system's appearance.
 theme_is_dark :: proc(theme: Theme, system_dark: bool) -> bool {
 	switch theme {
 	case .Light:
@@ -1686,7 +1270,6 @@ panel_is_dark :: proc() -> bool {
 	return theme_is_dark(panel_theme(), panel_system_is_dark())
 }
 
-// panel_system_is_dark reads the menu bar's appearance.
 panel_system_is_dark :: proc() -> bool {
 	app := msg_id0(objc_getClass("NSApplication"), sel_registerName("sharedApplication"))
 	if app == nil {

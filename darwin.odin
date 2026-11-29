@@ -164,6 +164,16 @@ msg_void_size :: proc(receiver: Id, selector: Sel, value: Size) {
 	send(receiver, selector, value)
 }
 
+msg_point_0 :: proc(receiver: Id, selector: Sel) -> Point {
+	send := transmute(proc "c" (Id, Sel) -> Point)objc_send_address
+	return send(receiver, selector)
+}
+
+msg_void_point :: proc(receiver: Id, selector: Sel, value: Point) {
+	send := transmute(proc "c" (Id, Sel, Point))objc_send_address
+	send(receiver, selector, value)
+}
+
 msg_id_rect :: proc(receiver: Id, selector: Sel, value: Rect) -> Id {
 	send := transmute(proc "c" (Id, Sel, Rect) -> Id)objc_send_address
 	return send(receiver, selector, value)

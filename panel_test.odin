@@ -1,14 +1,10 @@
-// Tests for the panel layout. The pure helpers are checked directly; the
-// maximized dashboard is checked against a real clay layout, which is the only
-// way to verify its geometry without driving the UI.
+// Tests for the neo-based panel layout, series downsampling, settings scene,
+// and docked mode dismissal behavior.
 
 package activity_monitor
 
 import "core:testing"
-import hw_clay "hw_clay:."
-import hw_clay_ui "ui_framework:clay"
-import coretext "ui_framework:coretext"
-import draw "ui_framework:draw"
+import neo "neo:."
 
 @(test)
 panel_block_rows_keeps_the_chart_minimum :: proc(t: ^testing.T) {
@@ -20,9 +16,8 @@ panel_block_rows_keeps_the_chart_minimum :: proc(t: ^testing.T) {
 
 @(test)
 panel_chart_column_is_a_third_of_the_content :: proc(t: ^testing.T) {
-	inner := f32(PANEL_WIDTH) - f32(PANEL_PADDING_HORIZONTAL)*2
-	testing.expect_value(t, panel_chart_column_width(PANEL_WIDTH), inner/3)
-	testing.expect_value(t, panel_chart_column_width(1440), (f32(1440)-f32(PANEL_PADDING_HORIZONTAL)*2)/3)
+	testing.expect_value(t, panel_chart_column_width(900), f32(300))
+	testing.expect_value(t, panel_chart_column_width(1440), f32(480))
 }
 
 @(test)
@@ -42,70 +37,16 @@ panel_window_text_names_the_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, panel_window_text(3600), "1h")
 }
 
-// panel_test_layout builds one maximized frame headlessly: clay, the text
-// renderer, and the fonts, without a window or a Metal device. The caller gets a
-// laid-out context to read element boxes from.
-panel_test_layout :: proc(t: ^testing.T) -> bool {
-	panel.width = 1400
-	panel.height = 900
-	coretext.context_init(&panel.text)
-	draw.list_init(&panel.list, pixel_ratio = 2)
-	panel.renderer = {
-		list            = &panel.list,
-		text            = &panel.text,
-		viewport_height = panel.height,
-	}
-	hw_clay_ui.renderer_register_font(&panel.renderer, FONT_BODY, "Iosevka")
-	hw_clay_ui.renderer_register_font(&panel.renderer, FONT_BOLD, "Iosevka-Bold")
-	panel.memory = make([]u8, hw_clay.min_memory_size())
-	if !testing.expect(
-		t,
-		hw_clay.initialize(&panel.clay, panel.memory, {panel.width, panel.height}, {handler = panel_clay_error}),
-		"clay initialize failed",
-	) {
-		return false
-	}
-	hw_clay.set_measure_text_function(&panel.clay, hw_clay_ui.measure_text, &panel.renderer)
-	return true
+@(test)
+panel_docked_mode_prevents_hide_on_resign_key :: proc(t: ^testing.T) {
+	testing.expect_value(t, panel_should_hide_on_resign_key(true, false), true)
+	testing.expect_value(t, panel_should_hide_on_resign_key(true, true), false)
+	testing.expect_value(t, panel_should_hide_on_resign_key(false, false), false)
+	testing.expect_value(t, panel_should_hide_on_resign_key(false, true), false)
 }
 
-panel_test_layout_destroy :: proc() {
-	delete(panel.memory)
-	panel.memory = nil
-	panel.clay = {}
-	draw.list_destroy(&panel.list)
-	panel.width = PANEL_WIDTH
-	panel.height = PANEL_MIN_HEIGHT
-}
-
-panel_test_box :: proc(t: ^testing.T, name: string, index: int) -> hw_clay.Bounding_Box {
-	data := hw_clay.get_element_data(&panel.clay, hw_clay.id_indexed(name, u32(index)))
-	if !testing.expectf(t, data.found, "%s-%d not found", name, index) {
-		return {}
-	}
-	return data.bounding_box
-}
-
-// panel_test_palette keeps the layout test off the appearance APIs.
-panel_test_palette :: proc() -> Panel_Palette {
-	return {
-		background  = {24, 24, 26, 255},
-		border      = {255, 255, 255, 28},
-		text        = {235, 235, 240, 255},
-		secondary   = {145, 145, 155, 255},
-		field       = {40, 40, 44, 255},
-		field_focus = {56, 56, 62, 255},
-		error       = {235, 118, 118, 255},
-		rank_red        = {225, 70, 70, 54},
-		rank_red_text   = {255, 138, 138, 255},
-		rank_yellow     = {225, 180, 70, 46},
-		rank_yellow_text = {248, 208, 120, 255},
-	}
-}
-
-// panel_test_rows is one header, a one-row group, and a five-row group.
 panel_test_rows :: proc() -> []Ui_Row {
-	rows := make([]Ui_Row, 7)
+	rows := make([]Ui_Row, 7, context.temp_allocator)
 	rows[0] = {kind = .Header, name = "Activity"}
 	rows[1] = {kind = .Group, key = "one", rank = 1, name = "one", cpu = "1.0%", memory = "10.0 MB"}
 	rows[2] = {kind = .Group, key = "two", rank = 2, name = "two"}
@@ -118,141 +59,112 @@ panel_test_rows :: proc() -> []Ui_Row {
 
 @(test)
 panel_maximized_block_spans_its_chart :: proc(t: ^testing.T) {
-	if !panel_test_layout(t) {
-		return
-	}
-	defer panel_test_layout_destroy()
+	block_one := panel_compute_block_layout(10, 20, 1200, 1)
+	block_two := panel_compute_block_layout(10, 20, 1200, 5)
+	testing.expect_value(t, block_one.rows_col.h, f32(PANEL_CHART_MIN_ROWS) * PANEL_ROW_HEIGHT)
+	testing.expect_value(t, block_two.rows_col.h, f32(5) * PANEL_ROW_HEIGHT)
 
-	rows := panel_test_rows()
-	_ = panel_build_tree(&panel.clay, rows, panel_test_palette(), .Maximized)
-
-	// Row 1 is a one-row group: the block is padded to the chart's minimum.
-	// Row 2's group has five rows, so its block is taller than the minimum.
-	block_one := panel_test_box(t, "panel-block", 1)
-	block_two := panel_test_box(t, "panel-block", 2)
-	testing.expect_value(t, block_one.height, f32(PANEL_CHART_MIN_ROWS)*PANEL_ROW_HEIGHT)
-	testing.expect_value(t, block_two.height, f32(5)*PANEL_ROW_HEIGHT)
-
-	// The block is the rows, the label column, and the chart column, in that
-	// order; the chart column is a third of the panel's content.
-	text := panel_test_box(t, "panel-block-rows", 1)
-	labels := panel_test_box(t, "panel-chart-labels", 1)
-	column := panel_test_box(t, "panel-chart-column", 1)
-	testing.expect_value(t, labels.width, PANEL_CHART_LABEL_WIDTH)
-	testing.expect_value(t, column.width, panel_chart_column_width(panel.width))
-	testing.expectf(
+	inner_w := f32(1200) - PANEL_BLOCK_PADDING * 2
+	testing.expect_value(t, block_one.labels_col.w, PANEL_CHART_LABEL_WIDTH)
+	testing.expect_value(t, block_one.chart_col.w, panel_chart_column_width(inner_w))
+	testing.expect_value(
 		t,
-		text.width+labels.width+column.width+f32(PANEL_CHART_GAP)*2 == block_one.width,
-		"text %.1f + labels %.1f + chart %.1f + gaps != block %.1f",
-		text.width,
-		labels.width,
-		column.width,
-		block_one.width,
+		block_one.rows_col.w + block_one.labels_col.w + block_one.chart_col.w + PANEL_CHART_GAP * 2,
+		inner_w,
 	)
 
-	// The series area spans each block above its axis line.
-	expected_heights := [2]f32 {
-		f32(PANEL_CHART_MIN_ROWS) * PANEL_ROW_HEIGHT,
-		f32(5) * PANEL_ROW_HEIGHT,
-	}
-	for expected, offset in expected_heights {
-		index := offset + 1
-		body := panel_test_box(t, "panel-chart", index)
-		axis := panel_test_box(t, "panel-chart-axis", index)
-		column_i := panel_test_box(t, "panel-chart-column", index)
-		testing.expect_value(t, axis.height, PANEL_CHART_AXIS_HEIGHT)
-		testing.expect_value(t, body.height+axis.height, expected)
-		testing.expect_value(t, body.width, column_i.width)
-		testing.expect_value(t, body.y, column_i.y)
-	}
-
-	// Each label cell is centered on the band its series occupies, so the
-	// values never sit on the chart.
-	body := panel_test_box(t, "panel-chart", 1)
-	cpu := panel_test_box(t, "panel-chart-label-cpu", 1)
-	memory := panel_test_box(t, "panel-chart-label-memory", 1)
-	spacer := panel_test_box(t, "panel-chart-label-axis", 1)
-	axis := panel_test_box(t, "panel-chart-axis", 1)
-	testing.expect_value(t, cpu.y, body.y)
-	testing.expect_value(t, cpu.height, body.height/2)
-	testing.expect_value(t, memory.y, body.y+body.height/2)
-	testing.expect_value(t, memory.height, body.height/2)
-	testing.expect_value(t, spacer.height, PANEL_CHART_AXIS_HEIGHT)
-	testing.expect_value(t, spacer.y, axis.y)
-}
-
-panel_test_box_id :: proc(t: ^testing.T, name: string) -> hw_clay.Bounding_Box {
-	data := hw_clay.get_element_data(&panel.clay, hw_clay.id(name))
-	if !testing.expectf(t, data.found, "%s not found", name) {
-		return {}
-	}
-	return data.bounding_box
+	// Label bands align with the two series bands above the axis.
+	testing.expect_value(t, block_one.chart_axis.h, PANEL_CHART_AXIS_HEIGHT)
+	testing.expect_value(t, block_one.chart_body.h + block_one.chart_axis.h, block_one.rows_col.h)
+	testing.expect_value(t, block_one.label_cpu.y, block_one.chart_body.y)
+	testing.expect_value(t, block_one.label_cpu.h, block_one.chart_body.h / 2)
+	testing.expect_value(t, block_one.label_mem.y, block_one.chart_body.y + block_one.chart_body.h / 2)
+	testing.expect_value(t, block_one.label_mem.h, block_one.chart_body.h / 2)
+	testing.expect_value(t, block_one.label_axis.y, block_one.chart_axis.y)
 }
 
 @(test)
 panel_labels_line_up_with_their_columns :: proc(t: ^testing.T) {
-	if !panel_test_layout(t) {
-		return
-	}
-	defer panel_test_layout_destroy()
-
-	rows := panel_test_rows()
-	_ = panel_build_tree(&panel.clay, rows, panel_test_palette(), .Maximized)
-
-	// The labels row reserves the same columns as a block, so every label sits
-	// over the values it names.
-	labels := panel_test_box_id(t, "panel-labels")
-	testing.expect_value(t, labels.height, PANEL_ROW_HEIGHT)
-	rows_cell := panel_test_box_id(t, "panel-labels-rows")
-	values := panel_test_box_id(t, "panel-labels-values")
-	chart := panel_test_box_id(t, "panel-labels-chart")
-	block_rows := panel_test_box(t, "panel-block-rows", 1)
-	block_chart := panel_test_box(t, "panel-chart-column", 1)
-	testing.expect_value(t, rows_cell.width, block_rows.width)
-	testing.expect_value(t, values.width, PANEL_CHART_LABEL_WIDTH)
-	testing.expect_value(t, chart.width, block_chart.width)
-	testing.expect_value(t, chart.x, block_chart.x)
-
-	// The popover carries the same labels over its sparkline column, laid out as
-	// one row: each label must sit to the right of the one before it.
-	_ = panel_build_tree(&panel.clay, rows, panel_test_palette(), .Popover)
-	testing.expect_value(t, panel_test_box_id(t, "panel-labels").height, PANEL_ROW_HEIGHT)
-	rank := panel_test_box_id(t, "panel-label-rank")
-	name := panel_test_box_id(t, "panel-label-name")
-	cpu := panel_test_box_id(t, "panel-label-cpu")
-	memory := panel_test_box_id(t, "panel-label-memory")
-	window_cpu := panel_test_box_id(t, "panel-label-window-cpu")
-	spark := panel_test_box_id(t, "panel-label-spark")
-	window_memory := panel_test_box_id(t, "panel-label-window-memory")
-	testing.expect(t, name.x > rank.x, "Process must follow #")
-	testing.expect(t, cpu.x > name.x, "CPU must follow Process")
-	testing.expect(t, memory.x > cpu.x, "Memory must follow CPU")
-	testing.expect(t, window_cpu.x > memory.x, "the window CPU label must follow Memory")
-	testing.expect(t, spark.x > window_cpu.x, "the spark label must follow the window CPU label")
-	testing.expect(t, window_memory.x > spark.x, "the window memory label must follow the spark label")
-	for box, index in ([]hw_clay.Bounding_Box{rank, name, cpu, memory, window_cpu, spark, window_memory}) {
-		testing.expectf(t, box.y == rank.y, "label %d is on a different row (%.1f vs %.1f)", index, box.y, rank.y)
-	}
+	stats := Stat_Selection{cpu = true, gpu = true, memory = true, window_cpu = true, window_memory = true}
+	cols := panel_compute_columns({0, 0, 720, PANEL_ROW_HEIGHT}, stats, show_spark = true)
+	testing.expect(t, cols.name.x > cols.rank.x, "Process must follow #")
+	testing.expect(t, cols.cpu.x > cols.name.x, "CPU must follow Process")
+	testing.expect(t, cols.gpu.x > cols.cpu.x, "GPU must follow CPU")
+	testing.expect(t, cols.memory.x > cols.gpu.x, "Memory must follow GPU")
+	testing.expect(t, cols.window_cpu.x > cols.memory.x, "window CPU must follow Memory")
+	testing.expect(t, cols.spark.x > cols.window_cpu.x, "spark must follow window CPU")
+	testing.expect(t, cols.window_memory.x > cols.spark.x, "window memory must follow spark")
 }
 
 @(test)
-panel_maximized_chart_series_scales_to_its_own_peak :: proc(t: ^testing.T) {
-	if !panel_test_layout(t) {
-		return
+panel_downsample_series_preserves_peak :: proc(t: ^testing.T) {
+	series: [120]f32
+	series[73] = 95.0
+	out: [PANEL_CHART_MAX_POINTS]f32
+	sampled := panel_downsample_series(series[:], out[:])
+	testing.expect_value(t, len(sampled), PANEL_CHART_MAX_POINTS)
+	peak: f32
+	for v in sampled {
+		peak = max(peak, v)
 	}
-	defer panel_test_layout_destroy()
+	testing.expect_value(t, peak, f32(95.0))
+}
 
-	// A flat series with a peak in the middle: the drawn line must stay inside
-	// the band the layout gave the chart.
+@(test)
+panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
 	rows := panel_test_rows()
-	rows[1].spark = {0, 0, 50, 0, 0}
-	rows[1].spark_memory = {0, 0, 0, 0, 0}
-	rows[1].cpu_peak = 50
-	_ = panel_build_tree(&panel.clay, rows, panel_test_palette(), .Maximized)
+	long_series: [120]f32
+	long_series[60] = 80
+	rows[1].spark = long_series[:]
+	rows[1].spark_memory = long_series[:]
+	rows[1].cpu_peak = 80
+	rows[1].memory_peak = 10 << 20
 
-	// Drawing runs against the draw list the layout filled, so this only checks
-	// that the series is accepted and does not touch the layout boxes.
-	panel_draw_charts(rows, panel_test_palette())
-	body := panel_test_box(t, "panel-chart", 1)
-	testing.expect(t, body.width > 0 && body.height > 0, "chart body has no area")
+	scene := new(neo.Scene)
+	defer {
+		neo.scene_destroy(scene)
+		free(scene)
+	}
+
+	// Popover scene
+	panel.scroll = neo.scroll_area_init()
+	panel_compose_scene(scene, {PANEL_WIDTH, 420}, rows, .Popover, dark = false, now_s = 1.0)
+	testing.expect(t, !scene.overflow, "popover scene overflowed")
+	has_dock := false
+	for item in neo.controls(scene) {
+		if item.id == neo.Id(Panel_Control_Id.Dock) {
+			has_dock = true
+		}
+	}
+	testing.expect(t, has_dock, "Dock toggle control must be registered")
+
+	// Maximized scene
+	panel.scroll = neo.scroll_area_init()
+	panel_compose_scene(scene, {1400, 900}, rows, .Maximized, dark = true, now_s = 2.0)
+	testing.expect(t, !scene.overflow, "maximized scene overflowed")
+
+	// Settings modal scene
+	settings.open = true
+	settings.texts[.Window] = "10"
+	settings.texts[.Interval] = "5"
+	defer {
+		settings.open = false
+		settings.texts[.Window] = ""
+		settings.texts[.Interval] = ""
+	}
+	panel_compose_scene(scene, {PANEL_WIDTH, SETTINGS_PANEL_HEIGHT}, nil, .Popover, dark = false, now_s = 3.0)
+	testing.expect(t, !scene.overflow, "settings scene overflowed")
+	has_save := false
+	has_theme := false
+	for item in neo.controls(scene) {
+		if item.id == neo.Id(Panel_Control_Id.Settings_Save) {
+			has_save = true
+		}
+		if item.id == neo.Id(Panel_Control_Id.Settings_Theme_Light) {
+			has_theme = true
+		}
+	}
+	testing.expect(t, has_save, "Settings Save button must be registered")
+	testing.expect(t, has_theme, "Settings Theme segmented control must be registered")
 }

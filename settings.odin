@@ -1,14 +1,14 @@
-// The in-panel settings modal: window and interval fields, the stat column
-// picker, validation, persistence, and the live config request. panel.odin
-// renders this state with hw_clay and routes clicks and keys here.
+// The in-panel settings modal: window and interval fields, theme selector,
+// stat column toggles, validation, persistence, and the live config request.
+// panel.odin renders this state with hw_neobrutalism components and routes
+// activations and keys here.
 
 package activity_monitor
 
 import "core:fmt"
-import "core:strings"
-import NS "core:sys/darwin/Foundation"
+import AK "vendor:darwin/AppKit"
 import text_input "hw_odin_ui_components:text_input"
-import hw_clay "hw_clay:."
+import neo "neo:."
 
 Settings_Field :: enum {
 	Window,
@@ -37,6 +37,7 @@ Settings :: struct {
 	original:         Config, // restored on cancel
 	texts:            [Settings_Field]string, // owned field text
 	editing:          text_input.State,
+	theme_motion:     neo.Segment_Motion,
 	message:          string, // owned status line
 	message_is_error: bool,
 }
@@ -70,6 +71,7 @@ settings_open :: proc() {
 	settings.texts[.Window] = fmt.aprintf("%.0f", settings.draft.window_seconds / 60)
 	settings.texts[.Interval] = fmt.aprintf("%.0f", settings.draft.interval_seconds)
 	settings.editing = {}
+	settings.theme_motion = {}
 	settings.message = ""
 	settings.message_is_error = false
 	settings.open = true
@@ -125,6 +127,12 @@ settings_focus_field :: proc(field: Settings_Field) {
 	panel_mark_dirty()
 }
 
+settings_blur_field :: proc() {
+	if settings.editing.active_field != 0 {
+		text_input.blur(&settings.editing)
+	}
+}
+
 settings_cycle_field :: proc() {
 	field, found := settings_field_for_id(settings.editing.active_field)
 	if !found {
@@ -141,6 +149,8 @@ settings_edit_insert :: proc(text: string) {
 		return
 	}
 	if text_input.replace_selection(&settings.editing, target, text) {
+		settings.message = ""
+		settings.message_is_error = false
 		panel_mark_dirty()
 	}
 }
@@ -152,13 +162,15 @@ settings_edit_delete :: proc(backward: bool) {
 	}
 	deleted := backward ? text_input.delete_backward(&settings.editing, target) : text_input.delete_forward(&settings.editing, target)
 	if deleted {
+		settings.message = ""
+		settings.message_is_error = false
 		panel_mark_dirty()
 	}
 }
 
 // settings_key handles one key event while the modal is open. It returns true
 // when the modal consumed the key.
-settings_key :: proc(event: ^NS.Event) -> bool {
+settings_key :: proc(event: ^AK.Event) -> bool {
 	if !settings.open {
 		return false
 	}
@@ -175,103 +187,120 @@ settings_key :: proc(event: ^NS.Event) -> bool {
 		settings_cycle_field()
 		return true
 	case SETTINGS_KEY_BACKSPACE:
-		settings_edit_delete(true)
-		return true
+		if settings_active_text() != nil {
+			settings_edit_delete(true)
+			return true
+		}
 	case SETTINGS_KEY_FORWARD_DELETE:
-		settings_edit_delete(false)
-		return true
+		if settings_active_text() != nil {
+			settings_edit_delete(false)
+			return true
+		}
 	case SETTINGS_KEY_LEFT:
 		if target := settings_active_text(); target != nil {
 			text_input.move_left(&settings.editing, target^, .Shift in modifiers)
 			panel_mark_dirty()
+			return true
 		}
-		return true
 	case SETTINGS_KEY_RIGHT:
 		if target := settings_active_text(); target != nil {
 			text_input.move_right(&settings.editing, target^, .Shift in modifiers)
 			panel_mark_dirty()
+			return true
 		}
-		return true
 	case SETTINGS_KEY_HOME:
 		if target := settings_active_text(); target != nil {
 			text_input.move_line_start(&settings.editing, target^, .Shift in modifiers)
 			panel_mark_dirty()
+			return true
 		}
-		return true
 	case SETTINGS_KEY_END:
 		if target := settings_active_text(); target != nil {
 			text_input.move_line_end(&settings.editing, target^, .Shift in modifiers)
 			panel_mark_dirty()
+			return true
 		}
-		return true
 	case SETTINGS_KEY_UP, SETTINGS_KEY_DOWN:
-		return true // single line fields
+		if settings_active_text() != nil {
+			return true // single line fields
+		}
 	case SETTINGS_KEY_A:
 		if .Command in modifiers {
 			if target := settings_active_text(); target != nil {
 				text_input.set_selection(&settings.editing, target^, 0, len(target^))
 				panel_mark_dirty()
+				return true
 			}
-			return true
 		}
 	}
 
-	characters := nsstring_to_string(event->characters())
-	if characters != "" && characters[0] >= 0x20 {
-		settings_edit_insert(characters)
+	if settings_active_text() != nil {
+		characters := nsstring_to_string(event->characters())
+		if characters != "" && characters[0] >= 0x20 {
+			settings_edit_insert(characters)
+		}
+		return true
 	}
-	return true
+	return false
 }
 
-// settings_click handles a click on one of the modal's element ids; it returns
-// true when the id belonged to the modal.
-settings_click :: proc(id: hw_clay.Element_Id) -> bool {
+// settings_activate handles a neo control activation for the settings modal;
+// returns true when the id belonged to the modal.
+settings_activate :: proc(id: neo.Id) -> bool {
 	if !settings.open {
 		return false
 	}
-	switch {
-	case id == hw_clay.id("settings-window"):
+	#partial switch Panel_Control_Id(id) {
+	case .Settings_Window:
 		settings_focus_field(.Window)
 		return true
-	case id == hw_clay.id("settings-interval"):
+	case .Settings_Interval:
 		settings_focus_field(.Interval)
 		return true
-	case id == hw_clay.id("check-cpu"):
+	case .Settings_Check_Cpu:
+		settings_blur_field()
 		settings.draft.show_cpu = !settings.draft.show_cpu
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("check-gpu"):
+	case .Settings_Check_Gpu:
+		settings_blur_field()
 		settings.draft.show_gpu = !settings.draft.show_gpu
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("check-memory"):
+	case .Settings_Check_Memory:
+		settings_blur_field()
 		settings.draft.show_memory = !settings.draft.show_memory
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("check-window-cpu"):
+	case .Settings_Check_Window_Cpu:
+		settings_blur_field()
 		settings.draft.show_window_cpu = !settings.draft.show_window_cpu
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("check-window-memory"):
+	case .Settings_Check_Window_Memory:
+		settings_blur_field()
 		settings.draft.show_window_memory = !settings.draft.show_window_memory
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("theme-system"):
+	case .Settings_Theme_System:
+		settings_blur_field()
 		settings.draft.theme = .System
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("theme-light"):
+	case .Settings_Theme_Light:
+		settings_blur_field()
 		settings.draft.theme = .Light
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("theme-dark"):
+	case .Settings_Theme_Dark:
+		settings_blur_field()
 		settings.draft.theme = .Dark
 		panel_mark_dirty()
 		return true
-	case id == hw_clay.id("settings-save"):
+	case .Settings_Save:
 		settings_save()
 		return true
-	case id == hw_clay.id("settings-cancel"):
+	case .Settings_Cancel:
 		settings_close()
 		return true
 	}

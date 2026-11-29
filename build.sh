@@ -3,10 +3,15 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ODIN_LIBS=$(CDPATH= cd -- "$ROOT/../odin_libraries" && pwd)
+NEO_DIR=$(CDPATH= cd -- "$ROOT/../hw_neobrutalism" && pwd)
 BUILD="$ROOT/build"
 mkdir -p "$BUILD"
 # The app embeds this precompiled shader library (shaders.odin).
-sh "$ODIN_LIBS/hw_odin_ui_framework/scripts/build-metallib.sh" "$BUILD/ui.metallib"
+if [ ! -s "$BUILD/ui.metallib" ] || [ "$NEO_DIR/neo/ui.metal" -nt "$BUILD/ui.metallib" ]; then
+  xcrun -sdk macosx metal -c "$NEO_DIR/neo/ui.metal" -o "$BUILD/ui.air"
+  xcrun -sdk macosx metallib "$BUILD/ui.air" -o "$BUILD/ui.metallib"
+  rm -f "$BUILD/ui.air"
+fi
 cd "$BUILD"
 
 MODE=${1:-release}
@@ -27,13 +32,13 @@ case "$MODE" in
     ;;
 esac
 
-# The panel is laid out with hw_clay and drawn through the ui_framework
-# renderer: CoreText text, draw list, Metal encoder. Foundation supplies
-# NSBundle, AppKit the status item and panel window; UserNotifications the
-# notification class lookups in notify.odin.
+# The panel is laid out and rendered with hw_neobrutalism (neo: CoreText text,
+# Metal shapes/lines/labels). Foundation supplies NSBundle, AppKit the status
+# item and panel window; UserNotifications the notification class lookups in
+# notify.odin.
 # shellcheck disable=SC2086
 hw-odin build "$ROOT" $FLAGS \
-  -collection:hw_clay="$ODIN_LIBS/hw_clay" \
+  -collection:neo="$NEO_DIR/neo" \
   -collection:ui_framework="$ODIN_LIBS/hw_odin_ui_framework" \
   -collection:hw_odin_ui_components="$ODIN_LIBS/hw_odin_ui_components" \
   -collection:native_update="$ODIN_LIBS/hw_odin_native_update" \

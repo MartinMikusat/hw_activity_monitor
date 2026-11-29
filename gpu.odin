@@ -94,7 +94,7 @@ gpu_time_by_pid :: proc(allocator := context.allocator) -> map[posix.pid_t]u64 {
 				continue
 			}
 			pid := gpu_client_pid(creator)
-			CoreFoundation.CFRelease(creator)
+			CoreFoundation.Release(creator)
 			if pid <= 0 {
 				io_object_release(client)
 				continue
@@ -105,7 +105,7 @@ gpu_time_by_pid :: proc(allocator := context.allocator) -> map[posix.pid_t]u64 {
 				if gpu_ns, ok := gpu_client_time(usage); ok {
 					totals[posix.pid_t(pid)] += gpu_ns
 				}
-				CoreFoundation.CFRelease(usage)
+				CoreFoundation.Release(usage)
 			}
 			io_object_release(client)
 		}
