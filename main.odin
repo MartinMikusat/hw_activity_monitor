@@ -79,6 +79,7 @@ monitor_apply_pending_config :: proc() {
 
 main :: proc() {
 	once := false
+	snapshot_dir := ""
 	config_path_override := ""
 	for argument in os.args[1:] {
 		switch {
@@ -87,12 +88,21 @@ main :: proc() {
 		case argument == "--version":
 			fmt.printf("hw_activity_monitor %s\n", VERSION)
 			return
+		case strings.has_prefix(argument, "--snapshot="):
+			snapshot_dir = argument[len("--snapshot="):]
 		case strings.has_prefix(argument, "--config="):
 			config_path_override = argument[len("--config="):]
 		case:
-			fmt.eprintln("usage: hw_activity_monitor [--once] [--version] [--config=PATH]")
+			fmt.eprintln("usage: hw_activity_monitor [--once] [--version] [--snapshot=DIR] [--config=PATH]")
 			os.exit(2)
 		}
+	}
+
+	if snapshot_dir != "" {
+		if !run_snapshot(snapshot_dir) {
+			os.exit(1)
+		}
+		return
 	}
 
 	config := config_defaults()

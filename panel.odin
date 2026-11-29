@@ -758,9 +758,9 @@ panel_compose_scene :: proc(
 	t := scene.theme
 	neo.begin_frame(scene, size, {0, 0, 0, 0}, animation_time_s = now_s)
 
-	// Outer neobrutalism card with rounded corners, ink border, and offset shadow.
-	card := neo.Rect{0, 0, max(1, size.x - t.depth), max(1, size.y - t.depth)}
-	neo.panel(scene, card, t.canvas, raised = true)
+	// Outer Swiss Grid frame: sharp 0-radius surface with 1px hairline border.
+	card := neo.Rect{0, 0, max(1, size.x), max(1, size.y)}
+	neo.panel(scene, card, t.canvas, raised = false)
 
 	if settings.open && mode == .Popover {
 		panel_draw_settings_view(scene, card, m)
@@ -780,7 +780,7 @@ panel_header_title :: proc(rows: []Ui_Row) -> string {
 	return "Activity Monitor"
 }
 
-// panel_button draws a neo button face with a crisp label at our exact font size.
+// panel_button draws a flat Swiss Grid button face with crisp Host Grotesk label.
 panel_button :: proc(
 	scene: ^neo.Scene,
 	id: neo.Id,
@@ -789,25 +789,29 @@ panel_button :: proc(
 	fill: neo.Color,
 	font_size: f32,
 	disabled := false,
+	accent_bar := false,
 ) {
 	t := scene.theme
 	if face, ok := neo.button_face(scene, id, bounds, title, fill, disabled = disabled); ok {
-		ink := t.muted if disabled else t.ink
+		ink := t.disabled_ink if disabled else neo.swiss_ink_for_fill(t, fill)
 		caption := neo.Rect{face.x + 4, face.y, max(1, face.w - 8), face.h}
-		neo.label(scene, caption, title, font_size, ink, .Semibold, .Center, fit = true)
+		neo.label(scene, caption, title, font_size, ink, neo.control_label_weight(t), .Center, fit = true)
+		if accent_bar && !disabled {
+			bar_h := max(2, math.round(2 * (font_size / f32(FONT_SIZE_DEFAULT))))
+			neo.rounded_rect(scene, {bounds.x, bounds.y + bounds.h - bar_h, bounds.w, bar_h}, t.accent)
+		}
 	}
 }
 
 panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics) {
 	t := scene.theme
-	bar := neo.Rect{card.x + t.border, card.y + t.border, max(1, card.w - t.border * 2), m.header_height - t.border}
+	border := neo.theme_border(t)
+	rule_h := max(2, neo.theme_size(t, 2.5))
+	bar := neo.Rect{card.x + border, card.y + border, max(1, card.w - border * 2), max(1, m.header_height - border - rule_h)}
 	panel.header_bar = bar
 
-	header_fill := t.lavender
-	neo.rounded_rect(scene, bar, header_fill, max(0, t.radius - t.border))
-	square_h := min(t.radius, bar.h / 2)
-	neo.rounded_rect(scene, {bar.x, bar.y + bar.h - square_h, bar.w, square_h}, header_fill, 0)
-	neo.rounded_rect(scene, {card.x, card.y + m.header_height - t.border, card.w, t.border}, t.outline, 0)
+	neo.rounded_rect(scene, bar, t.canvas)
+	neo.swiss_rule_heavy(scene, card.x + border, card.y + m.header_height - rule_h, max(1, card.w - border * 2))
 
 	btn_h := m.btn_h
 	btn_y := bar.y + (bar.h - btn_h) / 2
@@ -819,25 +823,25 @@ panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, 
 		if mode == .Popover {
 			settings_w := math.round(62 * m.unit)
 			right -= settings_w
-			panel_button(scene, neo.Id(Panel_Control_Id.Settings), {right, btn_y, settings_w, btn_h}, "Settings", t.peach, btn_font)
+			panel_button(scene, neo.Id(Panel_Control_Id.Settings), {right, btn_y, settings_w, btn_h}, "Settings", t.paper, btn_font)
 			right -= gap
 
 			max_w := math.round(66 * m.unit)
 			right -= max_w
-			panel_button(scene, neo.Id(Panel_Control_Id.Maximize), {right, btn_y, max_w, btn_h}, "Maximize", t.blue, btn_font)
+			panel_button(scene, neo.Id(Panel_Control_Id.Maximize), {right, btn_y, max_w, btn_h}, "Maximize", t.paper, btn_font)
 			right -= gap
 		} else {
 			restore_w := math.round(62 * m.unit)
 			right -= restore_w
-			panel_button(scene, neo.Id(Panel_Control_Id.Restore), {right, btn_y, restore_w, btn_h}, "Restore", t.blue, btn_font)
+			panel_button(scene, neo.Id(Panel_Control_Id.Restore), {right, btn_y, restore_w, btn_h}, "Restore", t.paper, btn_font)
 			right -= gap
 		}
 
 		dock_w := math.round(56 * m.unit)
 		right -= dock_w
 		dock_label := "Docked" if panel_docked else "Dock"
-		dock_fill := t.mint if panel_docked else t.paper
-		panel_button(scene, neo.Id(Panel_Control_Id.Dock), {right, btn_y, dock_w, btn_h}, dock_label, dock_fill, btn_font)
+		dock_fill := t.inverted_fill if panel_docked else t.paper
+		panel_button(scene, neo.Id(Panel_Control_Id.Dock), {right, btn_y, dock_w, btn_h}, dock_label, dock_fill, btn_font, accent_bar = panel_docked)
 		right -= gap
 
 		sort_w := math.round(44 * m.unit)
@@ -880,12 +884,14 @@ panel_draw_monitor_view :: proc(
 	neo.scroll_area_layout(scene, &panel.scroll, list_bounds, {0, content_height}, scrollbars = .Auto)
 
 	labels_strip := neo.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, m.labels_height}
-	neo.rounded_rect(scene, labels_strip, t.track, max(4, math.round(5 * m.unit)), t.outline, 1)
+	neo.rounded_rect(scene, labels_strip, t.track)
+	neo.swiss_rule_hairline(scene, labels_strip.x, labels_strip.y + labels_strip.h - 1, labels_strip.w)
 	if mode == .Maximized {
 		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS, m)
 		row_labels_rect := neo.Rect{sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h}
 		panel_draw_stat_labels(scene, row_labels_rect, stats, show_spark = false, m = m)
-		neo.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, "CPU / Memory trend", m.font_label, t.muted, .Semibold, .Center)
+		trend_lbl := neo.swiss_upper_string(scene, "CPU / Memory trend")
+		neo.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, trend_lbl, m.font_label, t.muted, .Bold, .Center, tracking = 0.09)
 	} else {
 		inner_labels := neo.Rect{labels_strip.x + 6, labels_strip.y, max(1, labels_strip.w - 12), labels_strip.h}
 		panel_draw_stat_labels(scene, inner_labels, stats, show_spark = true, m = m)
@@ -938,46 +944,47 @@ panel_draw_stat_labels :: proc(scene: ^neo.Scene, bounds: neo.Rect, stats: Stat_
 	t := scene.theme
 	cols := panel_compute_columns(bounds, stats, show_spark, m)
 	window := panel_window_text(panel_window_seconds())
-	neo.label(scene, cols.rank, "#", m.font_label, t.muted, .Semibold, .Right)
-	neo.label(scene, cols.name, "Process", m.font_label, t.muted, .Semibold, .Left)
+	neo.label(scene, cols.rank, "#", m.font_label, t.muted, .Bold, .Right, tracking = 0.09)
+	neo.label(scene, cols.name, neo.swiss_upper_string(scene, "Process"), m.font_label, t.muted, .Bold, .Left, tracking = 0.09)
 	if stats.cpu {
-		neo.label(scene, cols.cpu, "CPU", m.font_label, t.muted, .Semibold, .Right)
+		neo.label(scene, cols.cpu, "CPU", m.font_label, t.muted, .Bold, .Right, tracking = 0.09)
 	}
 	if stats.gpu {
-		neo.label(scene, cols.gpu, "GPU", m.font_label, t.muted, .Semibold, .Right)
+		neo.label(scene, cols.gpu, "GPU", m.font_label, t.muted, .Bold, .Right, tracking = 0.09)
 	}
 	if stats.memory {
-		neo.label(scene, cols.memory, "Memory", m.font_label, t.muted, .Semibold, .Right)
+		neo.label(scene, cols.memory, neo.swiss_upper_string(scene, "Memory"), m.font_label, t.muted, .Bold, .Right, tracking = 0.09)
 	}
 	if stats.window_cpu {
-		neo.label(scene, cols.window_cpu, fmt.tprintf("%s CPU", window), m.font_label, t.muted, .Semibold, .Right, fit = true)
+		win_lbl := neo.swiss_upper_string(scene, fmt.tprintf("%s CPU", window))
+		neo.label(scene, cols.window_cpu, win_lbl, m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
 		if show_spark {
-			neo.label(scene, cols.spark, "Trend", m.font_label, t.muted, .Semibold, .Center)
+			neo.label(scene, cols.spark, neo.swiss_upper_string(scene, "Trend"), m.font_label, t.muted, .Bold, .Center, tracking = 0.09)
 		}
 	}
 	if stats.window_memory {
-		neo.label(scene, cols.window_memory, "Mem change", m.font_label, t.muted, .Semibold, .Right, fit = true)
+		neo.label(scene, cols.window_memory, neo.swiss_upper_string(scene, "Mem change"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
 	}
 }
 
-panel_rank_row_fill :: proc(row: Ui_Row, t: neo.Theme) -> (fill: neo.Color, has_fill: bool, border: f32) {
+panel_rank_row_fill :: proc(row: Ui_Row, t: neo.Theme) -> (fill: neo.Color, has_fill: bool, accent_bar: neo.Color, has_bar: bool) {
 	if row.kind != .Group {
-		return {}, false, 0
+		return {}, false, {}, false
 	}
 	switch row.rank {
 	case 1:
-		return t.danger, true, 1.0
+		return t.track, true, t.accent, true
 	case 2, 3, 4:
-		return t.warning, true, 1.0
+		return t.paper, true, t.ink, true
 	case:
-		return t.paper, true, 1.0
+		return t.paper, true, {}, false
 	}
 }
 
 panel_rank_text_color :: proc(row: Ui_Row, t: neo.Theme) -> neo.Color {
 	switch row.rank {
 	case 1:
-		return t.invalid
+		return t.accent
 	case 2, 3, 4:
 		return t.ink
 	case:
@@ -1014,10 +1021,18 @@ panel_draw_data_row :: proc(
 	stats: Stat_Selection,
 	show_spark: bool,
 	m: Panel_Metrics,
+	show_bar := true,
 ) {
 	t := scene.theme
-	if fill, has_fill, border := panel_rank_row_fill(row, t); has_fill {
-		neo.rounded_rect(scene, row_rect, fill, max(4, math.round(5 * m.unit)), t.outline, border)
+	if fill, has_fill, bar_color, has_bar := panel_rank_row_fill(row, t); has_fill {
+		neo.rounded_rect(scene, row_rect, fill)
+		if show_bar && has_bar {
+			bar_w: f32 = 3 if row.rank == 1 else 2
+			neo.rounded_rect(scene, {row_rect.x, row_rect.y, bar_w, row_rect.h}, bar_color)
+		}
+		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w)
+	} else {
+		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w, neo.with_opacity(neo.swiss_rule_color(t), 0.55))
 	}
 	inner := neo.Rect{row_rect.x + 6, row_rect.y, max(1, row_rect.w - 12), row_rect.h}
 	cols := panel_compute_columns(inner, stats, show_spark, m)
@@ -1036,7 +1051,7 @@ panel_draw_data_row :: proc(
 	}
 
 	name_color := t.muted if row.kind == .Note else t.ink
-	name_weight := neo.Weight.Semibold if row.kind == .Group else .Regular
+	name_weight := neo.Weight.Bold if row.kind == .Group else .Regular
 	neo.label(scene, name_rect, row.name, m.font_size, name_color, name_weight, .Left)
 
 	if stats.cpu && row.cpu != "" {
@@ -1054,8 +1069,9 @@ panel_draw_data_row :: proc(
 		}
 		if show_spark && len(row.spark) >= 2 {
 			spark_box := neo.Rect{cols.spark.x, cols.spark.y + 2, cols.spark.w, max(4, cols.spark.h - 4)}
-			neo.rounded_rect(scene, spark_box, t.track, 3)
-			panel_draw_series(scene, {spark_box.x + 2, spark_box.y + 2, max(1, spark_box.w - 4), max(2, spark_box.h - 4)}, row.spark, t.focus, PANEL_SPARK_MAX_POINTS, show_baseline = false, show_peak_dot = false)
+			neo.rounded_rect(scene, spark_box, t.track, 0, neo.swiss_rule_color(t), 1)
+			spark_color := t.accent if row.rank == 1 else t.ink
+			panel_draw_series(scene, {spark_box.x + 2, spark_box.y + 2, max(1, spark_box.w - 4), max(2, spark_box.h - 4)}, row.spark, spark_color, PANEL_SPARK_MAX_POINTS, show_baseline = false, show_peak_dot = false)
 		}
 	}
 	if stats.window_memory && row.window_memory != "" {
@@ -1095,6 +1111,10 @@ panel_draw_maximized_blocks :: proc(
 		}
 
 		neo.panel(scene, block.card, t.paper, raised = false)
+		if _, _, bar_color, has_bar := panel_rank_row_fill(group_rows[0], t); has_bar {
+			bar_w: f32 = 3 if group_rows[0].rank == 1 else 2
+			neo.rounded_rect(scene, {block.card.x, block.card.y, bar_w, block.card.h}, bar_color)
+		}
 
 		for row, offset in group_rows {
 			row_rect := neo.Rect{
@@ -1103,29 +1123,34 @@ panel_draw_maximized_blocks :: proc(
 				block.rows_col.w,
 				m.row_height,
 			}
-			panel_draw_data_row(scene, row_rect, row, stats, show_spark = false, m = m)
+			panel_draw_data_row(scene, row_rect, row, stats, show_spark = false, m = m, show_bar = false)
 		}
 
-		group_row := group_rows[0]
-		panel_draw_chart_label(scene, block.label_cpu, panel_chart_cpu_text(group_row), panel_chart_peak_cpu_text(group_row), m)
-		panel_draw_chart_label(scene, block.label_mem, panel_chart_memory_text(group_row), panel_chart_peak_memory_text(group_row), m)
+		// Vertical Swiss hairline rules separating rows, labels, and chart columns.
+		sep1_x := block.rows_col.x + block.rows_col.w + m.chart_gap * 0.5
+		sep2_x := block.labels_col.x + block.labels_col.w + m.chart_gap * 0.5
+		neo.swiss_rule_vertical(scene, sep1_x, block.rows_col.y, block.rows_col.h)
+		neo.swiss_rule_vertical(scene, sep2_x, block.labels_col.y, block.labels_col.h)
 
-		neo.rounded_rect(scene, block.chart_body, t.track, max(4, math.round(5 * m.unit)), t.outline, 1)
+		group_row := group_rows[0]
+		panel_draw_chart_label(scene, block.label_cpu, panel_chart_cpu_text(group_row), panel_chart_peak_cpu_text(group_row), t.ink, m)
+		panel_draw_chart_label(scene, block.label_mem, panel_chart_memory_text(group_row), panel_chart_peak_memory_text(group_row), t.accent, m)
+
+		neo.rounded_rect(scene, block.chart_body, t.track, 0, neo.swiss_rule_color(t), 1)
 		half_h := block.chart_body.h / 2
 		cpu_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + 3, max(1, block.chart_body.w - 8), max(2, half_h - 4)}
 		mem_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + half_h + 2, max(1, block.chart_body.w - 8), max(2, half_h - 5)}
 		panel_draw_series(scene, cpu_band, group_row.spark, t.ink, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
-		panel_draw_series(scene, mem_band, group_row.spark_memory, t.focus, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
+		panel_draw_series(scene, mem_band, group_row.spark_memory, t.accent, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
 
 		neo.label(scene, block.chart_axis, panel_window_text(panel_window_seconds()), m.font_label, t.muted, .Mono, .Left)
 		neo.label(scene, block.chart_axis, "now", m.font_label, t.muted, .Mono, .Right)
 	}
 }
 
-panel_draw_chart_label :: proc(scene: ^neo.Scene, bounds: neo.Rect, value, peak: string, m: Panel_Metrics) {
-	t := scene.theme
+panel_draw_chart_label :: proc(scene: ^neo.Scene, bounds: neo.Rect, value, peak: string, color: neo.Color, m: Panel_Metrics) {
 	text := fmt.tprintf("%s  %s", value, peak) if peak != "" else value
-	neo.label(scene, bounds, text, m.font_label, t.ink, .Mono, .Right, fit = true)
+	neo.label(scene, bounds, text, m.font_label, color, .Mono, .Right, fit = true)
 }
 
 panel_chart_cpu_text :: proc(row: Ui_Row) -> string {
@@ -1197,7 +1222,7 @@ panel_draw_series :: proc(
 	}
 	t := scene.theme
 	if show_baseline {
-		neo.rounded_rect(scene, {bounds.x, bounds.y + bounds.h - 1, bounds.w, 1}, neo.with_opacity(t.outline, 0.25), 0)
+		neo.swiss_rule_hairline(scene, bounds.x, bounds.y + bounds.h - 1, bounds.w)
 	}
 	buf: [PANEL_CHART_MAX_POINTS]f32
 	cap_points := min(max_points, len(buf))
@@ -1230,7 +1255,7 @@ panel_draw_series :: proc(
 	if show_peak_dot {
 		dot_x := bounds.x + bounds.w * f32(peak_index) / f32(len(sampled) - 1)
 		dot_y := bounds.y + bounds.h - 1 - sampled[peak_index] * scale
-		neo.rounded_rect(scene, {dot_x - 2, dot_y - 2, 4, 4}, color, 2)
+		neo.rounded_rect(scene, {dot_x - 2, dot_y - 2, 4, 4}, color)
 	}
 }
 
@@ -1332,7 +1357,7 @@ panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect, m: Panel_Met
 	y += m.settings_btn_h + sec_sp
 
 	// Columns section
-	neo.label(scene, {x, y, w, math.round(18 * m.unit)}, "Columns", m.font_label, t.muted, .Bold, .Left)
+	_ = neo.swiss_sub_heading(scene, {x, y, w, math.round(18 * m.unit)}, "Columns", rule = true)
 	y += math.round(18 * m.unit) + math.round(4 * m.unit)
 
 	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Cpu), {x, y, w, m.settings_check_h}, "CPU", settings.draft.show_cpu)
@@ -1345,10 +1370,11 @@ panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect, m: Panel_Met
 	y += m.settings_check_h + check_sp
 	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Window_Memory), {x, y, w, m.settings_check_h}, "10-minute memory change", settings.draft.show_window_memory)
 
-	// Footer: status message + Cancel / Save buttons
+	// Footer: hairline divider + status message + Cancel / Save buttons
 	save_w := math.round(70 * m.unit)
 	cancel_w := math.round(70 * m.unit)
 	btn_y := card.y + card.h - m.settings_btn_h - pad_v
+	neo.swiss_rule_hairline(scene, x, btn_y - math.round(6 * m.unit), w)
 	save_rect := neo.Rect{x + w - save_w, btn_y, save_w, m.settings_btn_h}
 	cancel_rect := neo.Rect{save_rect.x - cancel_w - 8, btn_y, cancel_w, m.settings_btn_h}
 	msg_rect := neo.Rect{x, btn_y, max(40, cancel_rect.x - x - 10), m.settings_btn_h}
@@ -1357,7 +1383,7 @@ panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect, m: Panel_Met
 		neo.label(scene, msg_rect, settings.message, m.font_size, msg_color, .Semibold, .Left, fit = true)
 	}
 	panel_button(scene, neo.Id(Panel_Control_Id.Settings_Cancel), cancel_rect, "Cancel", t.paper, m.font_settings)
-	panel_button(scene, neo.Id(Panel_Control_Id.Settings_Save), save_rect, "Save", t.mint, m.font_settings)
+	panel_button(scene, neo.Id(Panel_Control_Id.Settings_Save), save_rect, "Save", t.accent, m.font_settings)
 }
 
 panel_draw_settings_field :: proc(
@@ -1374,16 +1400,17 @@ panel_draw_settings_field :: proc(
 	neo.text_field_surface(scene, id, bounds, title, invalid = settings.message_is_error, filled = len(text) > 0)
 
 	inner := neo.Rect{bounds.x + 8, bounds.y, max(1, bounds.w - 16), bounds.h}
+	measure_size := neo.swiss_font_size(t, m.font_settings) if neo.is_swiss(t) else m.font_settings
 	if focused {
 		sel_start, sel_end := text_input.selection_bounds(&settings.editing, text)
 		if sel_end > sel_start {
-			x0 := neo.label_advance(scene, text[:sel_start], m.font_settings, .Mono).? or_else 0
-			x1 := neo.label_advance(scene, text[:sel_end], m.font_settings, .Mono).? or_else x0
-			neo.rounded_rect(scene, {inner.x + x0, bounds.y + 5, max(2, x1 - x0), bounds.h - 10}, t.blue, 3)
+			x0 := neo.label_advance(scene, text[:sel_start], measure_size, .Mono).? or_else 0
+			x1 := neo.label_advance(scene, text[:sel_end], measure_size, .Mono).? or_else x0
+			neo.rounded_rect(scene, {inner.x + x0, bounds.y + 5, max(2, x1 - x0), bounds.h - 10}, neo.with_opacity(t.accent, 0.22))
 		}
 		caret := clamp(settings.editing.caret_byte_offset, 0, len(text))
-		caret_x := neo.label_advance(scene, text[:caret], m.font_settings, .Mono).? or_else 0
-		neo.rounded_rect(scene, {inner.x + caret_x, bounds.y + 5, 1.5, bounds.h - 10}, t.ink, 0)
+		caret_x := neo.label_advance(scene, text[:caret], measure_size, .Mono).? or_else 0
+		neo.rounded_rect(scene, {inner.x + caret_x, bounds.y + 5, 1.5, bounds.h - 10}, t.ink)
 	}
 	if text != "" {
 		neo.label(scene, inner, text, m.font_settings, t.ink, .Mono, .Left)
@@ -1393,12 +1420,9 @@ panel_draw_settings_field :: proc(
 // --------------------------------------------------------------- theme
 
 panel_theme_for :: proc(dark: bool, font_size: f32 = f32(FONT_SIZE_DEFAULT)) -> neo.Theme {
-	t := neo.dark_theme() if dark else neo.default_theme()
-	u := clamp(font_size, f32(FONT_SIZE_MIN), f32(FONT_SIZE_MAX)) / f32(FONT_SIZE_DEFAULT)
-	t.radius = max(5, math.round(9 * u))
-	t.border = max(1, math.round(1.4 * u * 2) / 2)
-	t.depth = max(2, math.round(2.5 * u))
-	return t
+	fs := clamp(font_size, f32(FONT_SIZE_MIN), f32(FONT_SIZE_MAX))
+	theme_fs := fs * (neo.DEFAULT_FONT_SIZE / neo.SWISS_FONT_BODY)
+	return neo.theme_with_font_size(neo.swiss_theme(dark), theme_fs)
 }
 
 panel_theme :: proc() -> Theme {
