@@ -806,12 +806,11 @@ panel_button :: proc(
 panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics) {
 	t := scene.theme
 	border := neo.theme_border(t)
-	rule_h := max(2, neo.theme_size(t, 2.5))
-	bar := neo.Rect{card.x + border, card.y + border, max(1, card.w - border * 2), max(1, m.header_height - border - rule_h)}
+	bar := neo.Rect{card.x + border, card.y + border, max(1, card.w - border * 2), max(1, m.header_height - border - 1)}
 	panel.header_bar = bar
 
 	neo.rounded_rect(scene, bar, t.canvas)
-	neo.swiss_rule_heavy(scene, card.x + border, card.y + m.header_height - rule_h, max(1, card.w - border * 2))
+	neo.swiss_rule_hairline(scene, card.x + border, card.y + m.header_height - 1, max(1, card.w - border * 2))
 
 	btn_h := m.btn_h
 	btn_y := bar.y + (bar.h - btn_h) / 2
