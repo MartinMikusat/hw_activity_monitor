@@ -803,6 +803,18 @@ panel_button :: proc(
 	}
 }
 
+panel_theme_is_dark :: proc(t: neo.Theme) -> bool {
+	return t.canvas.r < 0.5
+}
+
+panel_rule_color :: proc(t: neo.Theme, subtle := false) -> neo.Color {
+	base := neo.swiss_rule_color(t)
+	if panel_theme_is_dark(t) {
+		return neo.with_opacity(base, 0.30 if subtle else 0.55)
+	}
+	return neo.with_opacity(base, 0.55) if subtle else base
+}
+
 panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics) {
 	t := scene.theme
 	border := neo.theme_border(t)
@@ -810,7 +822,7 @@ panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, 
 	panel.header_bar = bar
 
 	neo.rounded_rect(scene, bar, t.canvas)
-	neo.swiss_rule_hairline(scene, card.x + border, card.y + m.header_height - 1, max(1, card.w - border * 2))
+	neo.swiss_rule_hairline(scene, card.x + border, card.y + m.header_height - 1, max(1, card.w - border * 2), panel_rule_color(t))
 
 	btn_h := m.btn_h
 	btn_y := bar.y + (bar.h - btn_h) / 2
@@ -884,7 +896,7 @@ panel_draw_monitor_view :: proc(
 
 	labels_strip := neo.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, m.labels_height}
 	neo.rounded_rect(scene, labels_strip, t.track)
-	neo.swiss_rule_hairline(scene, labels_strip.x, labels_strip.y + labels_strip.h - 1, labels_strip.w)
+	neo.swiss_rule_hairline(scene, labels_strip.x, labels_strip.y + labels_strip.h - 1, labels_strip.w, panel_rule_color(t))
 	if mode == .Maximized {
 		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS, m)
 		row_labels_rect := neo.Rect{sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h}
@@ -1025,12 +1037,12 @@ panel_draw_data_row :: proc(
 	t := scene.theme
 	if fill, has_fill, bar_color, has_bar := panel_rank_row_fill(row, t); has_fill {
 		neo.rounded_rect(scene, row_rect, fill)
-		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w)
+		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w, panel_rule_color(t))
 		if show_bar && has_bar {
 			neo.rounded_rect(scene, {row_rect.x, row_rect.y, 3, row_rect.h}, bar_color)
 		}
 	} else {
-		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w, neo.with_opacity(neo.swiss_rule_color(t), 0.55))
+		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w, panel_rule_color(t, subtle = true))
 	}
 	inner := neo.Rect{row_rect.x + 6, row_rect.y, max(1, row_rect.w - 12), row_rect.h}
 	cols := panel_compute_columns(inner, stats, show_spark, m)
@@ -1066,8 +1078,11 @@ panel_draw_data_row :: proc(
 			neo.label(scene, cols.window_cpu, row.window_cpu, m.font_size, t.ink, .Mono, .Right)
 		}
 		if show_spark && len(row.spark) >= 2 {
-			spark_box := neo.Rect{cols.spark.x, cols.spark.y + 2, cols.spark.w, max(4, cols.spark.h - 4)}
-			neo.rounded_rect(scene, spark_box, t.track, 0, neo.swiss_rule_color(t), 1)
+			spark_box := neo.Rect{cols.spark.x, row_rect.y, cols.spark.w, max(4, row_rect.h - 1)}
+			spark_rule := panel_rule_color(t)
+			neo.rounded_rect(scene, spark_box, t.track)
+			neo.swiss_rule_vertical(scene, spark_box.x, spark_box.y, spark_box.h, color = spark_rule)
+			neo.swiss_rule_vertical(scene, spark_box.x + spark_box.w - 1, spark_box.y, spark_box.h, color = spark_rule)
 			spark_color := t.ink
 			switch row.rank {
 			case 1:
@@ -1132,14 +1147,14 @@ panel_draw_maximized_blocks :: proc(
 		// Vertical Swiss hairline rules separating rows, labels, and chart columns.
 		sep1_x := block.rows_col.x + block.rows_col.w + m.chart_gap * 0.5
 		sep2_x := block.labels_col.x + block.labels_col.w + m.chart_gap * 0.5
-		neo.swiss_rule_vertical(scene, sep1_x, block.rows_col.y, block.rows_col.h)
-		neo.swiss_rule_vertical(scene, sep2_x, block.labels_col.y, block.labels_col.h)
+		neo.swiss_rule_vertical(scene, sep1_x, block.rows_col.y, block.rows_col.h, color = panel_rule_color(t))
+		neo.swiss_rule_vertical(scene, sep2_x, block.labels_col.y, block.labels_col.h, color = panel_rule_color(t))
 
 		group_row := group_rows[0]
 		panel_draw_chart_label(scene, block.label_cpu, panel_chart_cpu_text(group_row), panel_chart_peak_cpu_text(group_row), t.ink, m)
 		panel_draw_chart_label(scene, block.label_mem, panel_chart_memory_text(group_row), panel_chart_peak_memory_text(group_row), t.accent, m)
 
-		neo.rounded_rect(scene, block.chart_body, t.track, 0, neo.swiss_rule_color(t), 1)
+		neo.rounded_rect(scene, block.chart_body, t.track, 0, panel_rule_color(t), 1)
 		half_h := block.chart_body.h / 2
 		cpu_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + 3, max(1, block.chart_body.w - 8), max(2, half_h - 4)}
 		mem_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + half_h + 2, max(1, block.chart_body.w - 8), max(2, half_h - 5)}
