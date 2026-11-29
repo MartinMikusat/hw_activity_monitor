@@ -56,7 +56,7 @@ process_arguments :: proc(pid: posix.pid_t, buffer: []byte, allocator := context
 	return args[:]
 }
 
-process_cwd_base :: proc(pid: posix.pid_t) -> string {
+process_cwd_base :: proc(pid: posix.pid_t, allocator := context.temp_allocator) -> string {
 	info: darwin.proc_vnodepathinfo
 	if darwin.proc_pidinfo(pid, .VNODEPATHINFO, 0, &info, size_of(info)) != size_of(info) {
 		return ""
@@ -65,7 +65,7 @@ process_cwd_base :: proc(pid: posix.pid_t) -> string {
 	if path == "/" {
 		return ""
 	}
-	return filepath.base(path)
+	return strings.clone(filepath.base(path), allocator)
 }
 
 // process_detail_text is pure: the arguments and the working-directory base
