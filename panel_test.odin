@@ -46,6 +46,28 @@ panel_docked_mode_prevents_hide_on_resign_key :: proc(t: ^testing.T) {
 }
 
 @(test)
+panel_popover_expands_when_more_rows_arrive_while_visible :: proc(t: ^testing.T) {
+	// Visible popover with more rows arriving expands to full needed height.
+	h, resize := panel_target_popover_height(544, 210, visible = true, same_layout = true, same_font = true)
+	testing.expect_value(t, h, f32(544))
+	testing.expect_value(t, resize, true)
+
+	// Visible popover does not shrink on transient row drops.
+	h, resize = panel_target_popover_height(300, 544, visible = true, same_layout = true, same_font = true)
+	testing.expect_value(t, h, f32(544))
+	testing.expect_value(t, resize, false)
+
+	// Reopening (not visible) or returning from Settings (different layout) adopts exact height.
+	h, resize = panel_target_popover_height(300, 544, visible = false, same_layout = true, same_font = true)
+	testing.expect_value(t, h, f32(300))
+	testing.expect_value(t, resize, true)
+
+	h, resize = panel_target_popover_height(544, 380, visible = true, same_layout = false, same_font = true)
+	testing.expect_value(t, h, f32(544))
+	testing.expect_value(t, resize, true)
+}
+
+@(test)
 panel_metrics_scale_monotonically_with_font_size :: proc(t: ^testing.T) {
 	small := panel_metrics_for(8)
 	base := panel_metrics_for(f32(FONT_SIZE_DEFAULT))

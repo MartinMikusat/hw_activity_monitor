@@ -344,6 +344,7 @@ panel_window_show :: proc() {
 	}
 	ui_sort_now()
 	panel_apply_docked_window_style()
+	panel_sync_size(force = true)
 	panel_window_position()
 	panel_window.visible = true
 	panel_window.has_time = false

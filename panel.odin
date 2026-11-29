@@ -439,29 +439,77 @@ panel_window_seconds :: proc() -> f64 {
 
 // --------------------------------------------------------------- sizing
 
-panel_content_changed :: proc() {
-	layout := Panel_Layout.Popover
+panel_current_layout :: proc() -> Panel_Layout {
 	switch {
 	case panel_mode == .Maximized:
-		layout = .Maximized
+		return .Maximized
 	case settings.open:
-		layout = .Settings
+		return .Settings
 	}
+	return .Popover
+}
+
+// panel_target_popover_height decides the popover height for the current row
+// count. When already visible in popover mode at the same font size, it only
+// grows (never shrinks) so startup or newly busy processes expand the panel to
+// full height without jittering as transient rows come and go.
+panel_target_popover_height :: proc(
+	needed_height: f32,
+	current_height: f32,
+	visible: bool,
+	same_layout: bool,
+	same_font: bool,
+) -> (height: f32, should_resize: bool) {
+	if !visible || !same_layout || !same_font {
+		return needed_height, true
+	}
+	if needed_height > current_height + 0.5 {
+		return needed_height, true
+	}
+	return current_height, false
+}
+
+panel_sync_size :: proc(force := false) {
+	layout := panel_current_layout()
 	m := panel_metrics()
-	if panel_window.visible && layout == panel_sized_for && abs(m.font_size - panel_sized_font) < 0.01 {
-		panel_draw()
-		return
-	}
-	panel_sized_for = layout
-	panel_sized_font = m.font_size
+	same_layout := layout == panel_sized_for
+	same_font := abs(m.font_size - panel_sized_font) < 0.01
+
 	switch layout {
 	case .Maximized:
+		if !force && panel_window.visible && same_layout && same_font {
+			return
+		}
+		panel_sized_for = layout
+		panel_sized_font = m.font_size
 		panel_set_size(panel_maximized_width(), panel_maximized_height())
 	case .Settings:
+		if !force && panel_window.visible && same_layout && same_font {
+			return
+		}
+		panel_sized_for = layout
+		panel_sized_font = m.font_size
 		panel_set_size(m.panel_width, m.settings_height)
 	case .Popover:
-		panel_set_size(m.panel_width, panel_popover_height(m))
+		needed := panel_popover_height(m)
+		target_h, should_resize := panel_target_popover_height(
+			needed,
+			panel.height,
+			panel_window.visible && !force,
+			same_layout,
+			same_font,
+		)
+		if !should_resize {
+			return
+		}
+		panel_sized_for = layout
+		panel_sized_font = m.font_size
+		panel_set_size(m.panel_width, target_h)
 	}
+}
+
+panel_content_changed :: proc() {
+	panel_sync_size()
 	panel_draw()
 	panel_check_geometry("content_changed")
 }
