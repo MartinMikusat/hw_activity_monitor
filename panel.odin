@@ -60,7 +60,7 @@ UI_PROCESS_MIN_PERCENT :: 1.0
 UI_PROCESS_MEMORY_MIN_MB :: 512
 
 // Settings modal geometry.
-SETTINGS_PANEL_HEIGHT :: f32(456)
+SETTINGS_PANEL_HEIGHT :: f32(498)
 SETTINGS_FIELD_WIDTH :: f32(104)
 SETTINGS_FIELD_HEIGHT :: f32(32)
 SETTINGS_SEGMENT_HEIGHT :: f32(34)
@@ -84,6 +84,9 @@ Panel_Control_Id :: enum u64 {
 	Settings_Theme_System,
 	Settings_Theme_Light,
 	Settings_Theme_Dark,
+	Settings_Scale_Down,
+	Settings_Scale_Reset,
+	Settings_Scale_Up,
 	Settings_Check_Cpu,
 	Settings_Check_Gpu,
 	Settings_Check_Memory,
@@ -113,6 +116,7 @@ Panel_Layout :: enum {
 }
 
 panel_sized_for: Panel_Layout = .Popover
+panel_sized_scale: f32 = 1.0
 
 Panel :: struct {
 	window:         ^AK.Panel,
@@ -338,6 +342,19 @@ panel_window_seconds :: proc() -> f64 {
 
 // --------------------------------------------------------------- sizing
 
+panel_ui_scale :: proc() -> f32 {
+	raw := f64(1.0)
+	if settings.open {
+		raw = settings.draft.ui_scale
+	} else if ui_state.snapshot != nil {
+		raw = ui_state.snapshot.config.ui_scale
+	}
+	if raw <= 0 {
+		return 1.0
+	}
+	return f32(clamp(raw, UI_SCALE_MIN, UI_SCALE_MAX))
+}
+
 panel_content_changed :: proc() {
 	layout := Panel_Layout.Popover
 	switch {
@@ -346,18 +363,20 @@ panel_content_changed :: proc() {
 	case settings.open:
 		layout = .Settings
 	}
-	if panel_window.visible && layout == panel_sized_for {
+	scale := panel_ui_scale()
+	if panel_window.visible && layout == panel_sized_for && abs(scale - panel_sized_scale) < 0.001 {
 		panel_draw()
 		return
 	}
 	panel_sized_for = layout
+	panel_sized_scale = scale
 	switch layout {
 	case .Maximized:
 		panel_set_size(panel_maximized_width(), panel_maximized_height())
 	case .Settings:
-		panel_set_size(PANEL_WIDTH, panel_settings_height())
+		panel_set_size(math.round(f32(PANEL_WIDTH) * scale), math.round(panel_settings_height() * scale))
 	case .Popover:
-		panel_set_size(PANEL_WIDTH, panel_popover_height())
+		panel_set_size(math.round(f32(PANEL_WIDTH) * scale), math.round(panel_popover_height() * scale))
 	}
 	panel_draw()
 	panel_check_geometry("content_changed")
@@ -405,8 +424,10 @@ panel_settings_height :: proc() -> f32 {
 }
 
 panel_settings_resized :: proc() {
+	scale := panel_ui_scale()
 	panel_sized_for = .Settings
-	panel_set_size(PANEL_WIDTH, panel_settings_height())
+	panel_sized_scale = scale
+	panel_set_size(math.round(f32(PANEL_WIDTH) * scale), math.round(panel_settings_height() * scale))
 	panel_draw()
 }
 
@@ -539,7 +560,8 @@ panel_handle_scroll :: proc(point, delta: neo.Point) {
 	if settings.open {
 		return
 	}
-	viewport_clip := neo.Rect{0, 0, panel.width, panel.height}
+	ui := panel_ui_scale()
+	viewport_clip := neo.Rect{0, 0, panel.width / ui, panel.height / ui}
 	_ = neo.scroll_area_wheel(&panel.scroll, viewport_clip, point, delta)
 	panel_mark_dirty()
 }
@@ -608,7 +630,9 @@ panel_draw :: proc() {
 
 	rows := panel_rows()
 	now := panel_now_s()
-	panel_compose_scene(&panel.scene, {panel.width, panel.height}, rows, panel_mode, panel_is_dark(), now)
+	ui := panel_ui_scale()
+	logical_size := neo.Point{max(1, panel.width / ui), max(1, panel.height / ui)}
+	panel_compose_scene(&panel.scene, logical_size, rows, panel_mode, panel_is_dark(), now)
 
 	command_buffer := panel.queue->commandBuffer()
 	if command_buffer == nil {
@@ -627,7 +651,7 @@ panel_draw :: proc() {
 	}
 	drawable_size := panel.layer->drawableSize()
 	target_px := [2]uint{max(1, uint(math.round(f64(drawable_size.width)))), max(1, uint(math.round(f64(drawable_size.height))))}
-	if !neo.encode(&panel.renderer, &panel.scene, encoder, scale, target_pixels = target_px) {
+	if !neo.encode(&panel.renderer, &panel.scene, encoder, scale * ui, target_pixels = target_px) {
 		fmt.eprintln("[panel] neo encode failed (overflow=%v, draws=%d, items=%d)\n", panel.scene.overflow, panel.scene.draw_count, panel.scene.item_count)
 	}
 	encoder->endEncoding()
@@ -755,7 +779,8 @@ panel_draw_monitor_view :: proc(
 	}
 
 	content_height := panel_measure_list_height(rows, mode)
-	neo.scroll_area_layout(scene, &panel.scroll, list_bounds, {list_bounds.w, content_height}, scrollbars = .Auto)
+	// Width 0 disables horizontal scrolling so a vertical scrollbar never triggers a horizontal one.
+	neo.scroll_area_layout(scene, &panel.scroll, list_bounds, {0, content_height}, scrollbars = .Auto)
 
 	// Draw labels aligned to the scroll viewport width (so labels line up with
 	// rows even when the vertical scrollbar gutter is visible).
@@ -1176,7 +1201,41 @@ panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect) {
 		motion = &settings.theme_motion,
 		config = {title = "Theme"},
 	)
-	y += SETTINGS_SEGMENT_HEIGHT + 16
+	y += SETTINGS_SEGMENT_HEIGHT + 12
+
+	// Scale control (- | 100% | +)
+	scale_cur := panel_ui_scale()
+	step_w := f32(34)
+	val_w := f32(72)
+	scale_gap := f32(6)
+	scale_total_w := step_w * 2 + val_w + scale_gap * 2
+	scale_x := x + w - scale_total_w
+	neo.label(scene, {x, y, w - scale_total_w - 12, SETTINGS_BUTTON_HEIGHT}, "Scale", 14, t.ink, .Semibold, .Left)
+	neo.button(
+		scene,
+		neo.Id(Panel_Control_Id.Settings_Scale_Down),
+		{scale_x, y, step_w, SETTINGS_BUTTON_HEIGHT},
+		"−",
+		t.paper,
+		disabled = scale_cur <= f32(UI_SCALE_MIN) + 0.001,
+	)
+	neo.button(
+		scene,
+		neo.Id(Panel_Control_Id.Settings_Scale_Reset),
+		{scale_x + step_w + scale_gap, y, val_w, SETTINGS_BUTTON_HEIGHT},
+		fmt.tprintf("%.0f%%", math.round(f64(scale_cur) * 100)),
+		t.paper,
+		fit = true,
+	)
+	neo.button(
+		scene,
+		neo.Id(Panel_Control_Id.Settings_Scale_Up),
+		{scale_x + step_w + val_w + scale_gap * 2, y, step_w, SETTINGS_BUTTON_HEIGHT},
+		"+",
+		t.paper,
+		disabled = scale_cur >= f32(UI_SCALE_MAX) - 0.001,
+	)
+	y += SETTINGS_BUTTON_HEIGHT + 14
 
 	// Columns section
 	neo.label(scene, {x, y, w, 20}, "Columns", 12, t.muted, .Bold, .Left)

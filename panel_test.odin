@@ -131,6 +131,7 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 	panel.scroll = neo.scroll_area_init()
 	panel_compose_scene(scene, {PANEL_WIDTH, 420}, rows, .Popover, dark = false, now_s = 1.0)
 	testing.expect(t, !scene.overflow, "popover scene overflowed")
+	testing.expect_value(t, panel.scroll.maximum.x, f32(0))
 	has_dock := false
 	for item in neo.controls(scene) {
 		if item.id == neo.Id(Panel_Control_Id.Dock) {
@@ -146,6 +147,7 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 
 	// Settings modal scene
 	settings.open = true
+	settings.draft = config_defaults()
 	settings.texts[.Window] = "10"
 	settings.texts[.Interval] = "5"
 	defer {
@@ -157,6 +159,7 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 	testing.expect(t, !scene.overflow, "settings scene overflowed")
 	has_save := false
 	has_theme := false
+	has_scale := false
 	for item in neo.controls(scene) {
 		if item.id == neo.Id(Panel_Control_Id.Settings_Save) {
 			has_save = true
@@ -164,7 +167,11 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 		if item.id == neo.Id(Panel_Control_Id.Settings_Theme_Light) {
 			has_theme = true
 		}
+		if item.id == neo.Id(Panel_Control_Id.Settings_Scale_Down) {
+			has_scale = true
+		}
 	}
 	testing.expect(t, has_save, "Settings Save button must be registered")
 	testing.expect(t, has_theme, "Settings Theme segmented control must be registered")
+	testing.expect(t, has_scale, "Settings Scale control must be registered")
 }

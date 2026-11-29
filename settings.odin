@@ -6,6 +6,7 @@
 package activity_monitor
 
 import "core:fmt"
+import "core:math"
 import AK "vendor:darwin/AppKit"
 import text_input "hw_odin_ui_components:text_input"
 import neo "neo:."
@@ -108,8 +109,27 @@ settings_save :: proc() {
 		panel_mark_dirty()
 		return
 	}
+	if ui_state.snapshot != nil {
+		ui_state.snapshot.config.ui_scale = config.ui_scale
+		ui_state.snapshot.config.theme = config.theme
+	}
 	monitor_request_config(config)
 	settings_close()
+}
+
+settings_step_scale :: proc(delta: f64) {
+	current := settings.draft.ui_scale
+	if current <= 0 {
+		current = 1.0
+	}
+	next := math.round((current + delta) / UI_SCALE_STEP) * UI_SCALE_STEP
+	settings.draft.ui_scale = clamp(next, UI_SCALE_MIN, UI_SCALE_MAX)
+	panel_settings_resized()
+}
+
+settings_reset_scale :: proc() {
+	settings.draft.ui_scale = 1.0
+	panel_settings_resized()
 }
 
 settings_active_text :: proc() -> ^string {
@@ -296,6 +316,18 @@ settings_activate :: proc(id: neo.Id) -> bool {
 		settings_blur_field()
 		settings.draft.theme = .Dark
 		panel_mark_dirty()
+		return true
+	case .Settings_Scale_Down:
+		settings_blur_field()
+		settings_step_scale(-UI_SCALE_STEP)
+		return true
+	case .Settings_Scale_Reset:
+		settings_blur_field()
+		settings_reset_scale()
+		return true
+	case .Settings_Scale_Up:
+		settings_blur_field()
+		settings_step_scale(UI_SCALE_STEP)
 		return true
 	case .Settings_Save:
 		settings_save()
