@@ -35,7 +35,7 @@ Config :: struct {
 	auto_update:       bool,
 	launch_at_login:   bool,
 	theme:             Theme,
-	ui_scale:          f64,
+	font_size:         f64,
 }
 
 // Defaults are tuned for a single-core runaway like a forgotten demo window at
@@ -66,9 +66,10 @@ DEFAULT_SAFELIST := [?]string{
 	"com.docker",
 }
 
-UI_SCALE_MIN :: 0.60
-UI_SCALE_MAX :: 1.50
-UI_SCALE_STEP :: 0.05
+FONT_SIZE_DEFAULT :: 10.0
+FONT_SIZE_MIN :: 8.0
+FONT_SIZE_MAX :: 18.0
+FONT_SIZE_STEP :: 1.0
 
 config_defaults :: proc() -> Config {
 	return {
@@ -87,7 +88,7 @@ config_defaults :: proc() -> Config {
 		auto_update       = true,
 		launch_at_login   = true,
 		theme             = .System,
-		ui_scale          = 1.0,
+		font_size         = FONT_SIZE_DEFAULT,
 	}
 }
 
@@ -132,10 +133,10 @@ config_validate :: proc(config: ^Config) {
 	}
 	config.sustained_seconds = clamp(config.sustained_seconds, 10, 86400)
 	config.cooldown_seconds = clamp(config.cooldown_seconds, 0, 86400)
-	if config.ui_scale <= 0 {
-		config.ui_scale = 1.0
+	if config.font_size <= 0 {
+		config.font_size = FONT_SIZE_DEFAULT
 	} else {
-		config.ui_scale = clamp(config.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX)
+		config.font_size = clamp(config.font_size, FONT_SIZE_MIN, FONT_SIZE_MAX)
 	}
 }
 

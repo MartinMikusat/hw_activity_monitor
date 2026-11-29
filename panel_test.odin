@@ -1,5 +1,5 @@
-// Tests for the neo-based panel layout, series downsampling, settings scene,
-// and docked mode dismissal behavior.
+// Tests for the neo-based panel layout, font-size-derived metrics, series
+// downsampling, settings scene, and docked mode dismissal behavior.
 
 package activity_monitor
 
@@ -45,6 +45,16 @@ panel_docked_mode_prevents_hide_on_resign_key :: proc(t: ^testing.T) {
 	testing.expect_value(t, panel_should_hide_on_resign_key(false, true), false)
 }
 
+@(test)
+panel_metrics_scale_monotonically_with_font_size :: proc(t: ^testing.T) {
+	small := panel_metrics_for(8)
+	base := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	large := panel_metrics_for(14)
+	testing.expect(t, small.panel_width < base.panel_width && base.panel_width < large.panel_width, "panel_width must scale with font_size")
+	testing.expect(t, small.row_height < base.row_height && base.row_height < large.row_height, "row_height must scale with font_size")
+	testing.expect(t, small.settings_height < base.settings_height && base.settings_height < large.settings_height, "settings_height must scale with font_size")
+}
+
 panel_test_rows :: proc() -> []Ui_Row {
 	rows := make([]Ui_Row, 7, context.temp_allocator)
 	rows[0] = {kind = .Header, name = "Activity"}
@@ -59,22 +69,23 @@ panel_test_rows :: proc() -> []Ui_Row {
 
 @(test)
 panel_maximized_block_spans_its_chart :: proc(t: ^testing.T) {
-	block_one := panel_compute_block_layout(10, 20, 1200, 1)
-	block_two := panel_compute_block_layout(10, 20, 1200, 5)
-	testing.expect_value(t, block_one.rows_col.h, f32(PANEL_CHART_MIN_ROWS) * PANEL_ROW_HEIGHT)
-	testing.expect_value(t, block_two.rows_col.h, f32(5) * PANEL_ROW_HEIGHT)
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	block_one := panel_compute_block_layout(10, 20, 1200, 1, m)
+	block_two := panel_compute_block_layout(10, 20, 1200, 5, m)
+	testing.expect_value(t, block_one.rows_col.h, f32(PANEL_CHART_MIN_ROWS) * m.row_height)
+	testing.expect_value(t, block_two.rows_col.h, f32(5) * m.row_height)
 
-	inner_w := f32(1200) - PANEL_BLOCK_PADDING * 2
-	testing.expect_value(t, block_one.labels_col.w, PANEL_CHART_LABEL_WIDTH)
+	inner_w := f32(1200) - m.block_pad * 2
+	testing.expect_value(t, block_one.labels_col.w, m.chart_label_w)
 	testing.expect_value(t, block_one.chart_col.w, panel_chart_column_width(inner_w))
 	testing.expect_value(
 		t,
-		block_one.rows_col.w + block_one.labels_col.w + block_one.chart_col.w + PANEL_CHART_GAP * 2,
+		block_one.rows_col.w + block_one.labels_col.w + block_one.chart_col.w + m.chart_gap * 2,
 		inner_w,
 	)
 
 	// Label bands align with the two series bands above the axis.
-	testing.expect_value(t, block_one.chart_axis.h, PANEL_CHART_AXIS_HEIGHT)
+	testing.expect_value(t, block_one.chart_axis.h, m.chart_axis_h)
 	testing.expect_value(t, block_one.chart_body.h + block_one.chart_axis.h, block_one.rows_col.h)
 	testing.expect_value(t, block_one.label_cpu.y, block_one.chart_body.y)
 	testing.expect_value(t, block_one.label_cpu.h, block_one.chart_body.h / 2)
@@ -85,8 +96,9 @@ panel_maximized_block_spans_its_chart :: proc(t: ^testing.T) {
 
 @(test)
 panel_labels_line_up_with_their_columns :: proc(t: ^testing.T) {
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
 	stats := Stat_Selection{cpu = true, gpu = true, memory = true, window_cpu = true, window_memory = true}
-	cols := panel_compute_columns({0, 0, 720, PANEL_ROW_HEIGHT}, stats, show_spark = true)
+	cols := panel_compute_columns({0, 0, m.panel_width, m.row_height}, stats, show_spark = true, m = m)
 	testing.expect(t, cols.name.x > cols.rank.x, "Process must follow #")
 	testing.expect(t, cols.cpu.x > cols.name.x, "CPU must follow Process")
 	testing.expect(t, cols.gpu.x > cols.cpu.x, "GPU must follow CPU")
@@ -127,9 +139,11 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 		free(scene)
 	}
 
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+
 	// Popover scene
 	panel.scroll = neo.scroll_area_init()
-	panel_compose_scene(scene, {PANEL_WIDTH, 420}, rows, .Popover, dark = false, now_s = 1.0)
+	panel_compose_scene(scene, {m.panel_width, 400}, rows, .Popover, dark = false, now_s = 1.0, font_size = m.font_size)
 	testing.expect(t, !scene.overflow, "popover scene overflowed")
 	testing.expect_value(t, panel.scroll.maximum.x, f32(0))
 	has_dock := false
@@ -142,10 +156,10 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 
 	// Maximized scene
 	panel.scroll = neo.scroll_area_init()
-	panel_compose_scene(scene, {1400, 900}, rows, .Maximized, dark = true, now_s = 2.0)
+	panel_compose_scene(scene, {1400, 900}, rows, .Maximized, dark = true, now_s = 2.0, font_size = m.font_size)
 	testing.expect(t, !scene.overflow, "maximized scene overflowed")
 
-	// Settings modal scene
+	// Settings modal scene at default and larger font sizes
 	settings.open = true
 	settings.draft = config_defaults()
 	settings.texts[.Window] = "10"
@@ -155,11 +169,11 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 		settings.texts[.Window] = ""
 		settings.texts[.Interval] = ""
 	}
-	panel_compose_scene(scene, {PANEL_WIDTH, SETTINGS_PANEL_HEIGHT}, nil, .Popover, dark = false, now_s = 3.0)
+	panel_compose_scene(scene, {m.panel_width, m.settings_height}, nil, .Popover, dark = false, now_s = 3.0, font_size = m.font_size)
 	testing.expect(t, !scene.overflow, "settings scene overflowed")
 	has_save := false
 	has_theme := false
-	has_scale := false
+	has_font := false
 	for item in neo.controls(scene) {
 		if item.id == neo.Id(Panel_Control_Id.Settings_Save) {
 			has_save = true
@@ -167,11 +181,11 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 		if item.id == neo.Id(Panel_Control_Id.Settings_Theme_Light) {
 			has_theme = true
 		}
-		if item.id == neo.Id(Panel_Control_Id.Settings_Scale_Down) {
-			has_scale = true
+		if item.id == neo.Id(Panel_Control_Id.Settings_Font_Down) {
+			has_font = true
 		}
 	}
 	testing.expect(t, has_save, "Settings Save button must be registered")
 	testing.expect(t, has_theme, "Settings Theme segmented control must be registered")
-	testing.expect(t, has_scale, "Settings Scale control must be registered")
+	testing.expect(t, has_font, "Settings Font size control must be registered")
 }

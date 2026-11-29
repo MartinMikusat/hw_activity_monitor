@@ -110,25 +110,25 @@ settings_save :: proc() {
 		return
 	}
 	if ui_state.snapshot != nil {
-		ui_state.snapshot.config.ui_scale = config.ui_scale
+		ui_state.snapshot.config.font_size = config.font_size
 		ui_state.snapshot.config.theme = config.theme
 	}
 	monitor_request_config(config)
 	settings_close()
 }
 
-settings_step_scale :: proc(delta: f64) {
-	current := settings.draft.ui_scale
+settings_step_font_size :: proc(delta: f64) {
+	current := settings.draft.font_size
 	if current <= 0 {
-		current = 1.0
+		current = FONT_SIZE_DEFAULT
 	}
-	next := math.round((current + delta) / UI_SCALE_STEP) * UI_SCALE_STEP
-	settings.draft.ui_scale = clamp(next, UI_SCALE_MIN, UI_SCALE_MAX)
+	next := math.round(current + delta)
+	settings.draft.font_size = clamp(next, FONT_SIZE_MIN, FONT_SIZE_MAX)
 	panel_settings_resized()
 }
 
-settings_reset_scale :: proc() {
-	settings.draft.ui_scale = 1.0
+settings_reset_font_size :: proc() {
+	settings.draft.font_size = FONT_SIZE_DEFAULT
 	panel_settings_resized()
 }
 
@@ -317,17 +317,17 @@ settings_activate :: proc(id: neo.Id) -> bool {
 		settings.draft.theme = .Dark
 		panel_mark_dirty()
 		return true
-	case .Settings_Scale_Down:
+	case .Settings_Font_Down:
 		settings_blur_field()
-		settings_step_scale(-UI_SCALE_STEP)
+		settings_step_font_size(-FONT_SIZE_STEP)
 		return true
-	case .Settings_Scale_Reset:
+	case .Settings_Font_Reset:
 		settings_blur_field()
-		settings_reset_scale()
+		settings_reset_font_size()
 		return true
-	case .Settings_Scale_Up:
+	case .Settings_Font_Up:
 		settings_blur_field()
-		settings_step_scale(UI_SCALE_STEP)
+		settings_step_font_size(FONT_SIZE_STEP)
 		return true
 	case .Settings_Save:
 		settings_save()

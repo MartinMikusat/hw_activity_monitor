@@ -426,8 +426,7 @@ panel_event_point :: proc(event: ^AK.Event) -> (neo.Point, bool) {
 	}
 	in_window := event->locationInWindow()
 	in_view := view->convertPoint_fromView(in_window, nil)
-	ui := panel_ui_scale()
-	return {f32(in_view.x) / ui, (panel.height - f32(in_view.y)) / ui}, true
+	return {f32(in_view.x), panel.height - f32(in_view.y)}, true
 }
 
 panel_scroll_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Event) {
@@ -438,10 +437,9 @@ panel_scroll_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Event) {
 	}
 	delta_x := event->scrollingDeltaX()
 	delta_y := event->scrollingDeltaY()
-	ui := panel_ui_scale()
 	// AppKit scrollingDeltaY is positive when scrolling up (content moves down),
 	// whereas neo.Scroll_Area offset increases downward.
-	panel_handle_scroll(point, {-f32(delta_x) / ui, -f32(delta_y) / ui})
+	panel_handle_scroll(point, {-f32(delta_x), -f32(delta_y)})
 	panel_window_begin_scrolling()
 }
 

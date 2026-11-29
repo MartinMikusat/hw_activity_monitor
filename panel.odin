@@ -1,9 +1,9 @@
 // The panel surface: hw_neobrutalism (neo) layout and components rendered into
-// the panel's CAMetalLayer.
+// the panel's CAMetalLayer at native backing scale.
 //
-// panel_window.odin owns the window, view, layer, docked-mode window behavior,
-// input events, and display-link clock; this file owns the neo.Scene,
-// neo.Renderer, layout geometry, and draw call.
+// All layout dimensions, typography, button sizes, and theme radii/borders are
+// computed as functions of the configured font size (default 10 pt) so resizing
+// stays razor-sharp with no fractional texture scaling.
 
 package activity_monitor
 
@@ -18,33 +18,15 @@ import neo "neo:."
 import QC "vendor:darwin/QuartzCore"
 import MTL "vendor:darwin/Metal"
 
-PANEL_WIDTH :: 792
-PANEL_MIN_HEIGHT :: 180
-PANEL_MAX_HEIGHT :: 680
-PANEL_HEADER_HEIGHT :: f32(46)
-PANEL_LABELS_HEIGHT :: f32(24)
-PANEL_ROW_HEIGHT :: f32(24)
-PANEL_ROW_GAP :: f32(6)
-PANEL_PADDING_X :: f32(10)
-PANEL_PADDING_Y :: f32(8)
-PANEL_FONT_SIZE :: f32(12)
-PANEL_STAT_CPU_WIDTH :: f32(46)
-PANEL_STAT_GPU_WIDTH :: f32(46)
-PANEL_STAT_MEMORY_WIDTH :: f32(66)
-PANEL_STAT_WINDOW_CPU_WIDTH :: f32(48)
-PANEL_STAT_WINDOW_MEMORY_WIDTH :: f32(76)
-PANEL_SPARK_WIDTH :: f32(64)
-PANEL_RANK_WIDTH :: f32(24)
-PANEL_PROCESS_RANK_WIDTH :: f32(36)
+// Reference dimensions at the default 10 pt font size (used for initial window
+// creation and tests; live layout always derives from Panel_Metrics).
+PANEL_WIDTH :: 660
+PANEL_MIN_HEIGHT :: 150
+PANEL_MAX_HEIGHT :: 544
 PANEL_PROCESS_RANK_CHARS :: 6
 
-// Maximized dashboard geometry.
+// Maximized dashboard constants.
 PANEL_CHART_MIN_ROWS :: 4
-PANEL_CHART_AXIS_HEIGHT :: f32(18)
-PANEL_CHART_GAP :: f32(10)
-PANEL_CHART_LABEL_WIDTH :: f32(190)
-PANEL_BLOCK_PADDING :: f32(8)
-PANEL_BLOCK_GAP :: f32(8)
 PANEL_MAXIMIZED_MARGIN :: f64(16)
 
 // Downsampling caps so sparklines and maximized charts never approach neo.MAX_DRAWS (1536).
@@ -59,13 +41,128 @@ UI_PROCESS_LIMIT_PER_GROUP :: 4
 UI_PROCESS_MIN_PERCENT :: 1.0
 UI_PROCESS_MEMORY_MIN_MB :: 512
 
-// Settings modal geometry.
-SETTINGS_PANEL_HEIGHT :: f32(498)
-SETTINGS_FIELD_WIDTH :: f32(104)
-SETTINGS_FIELD_HEIGHT :: f32(32)
-SETTINGS_SEGMENT_HEIGHT :: f32(34)
-SETTINGS_CHECK_HEIGHT :: f32(26)
-SETTINGS_BUTTON_HEIGHT :: f32(32)
+// Panel_Metrics derives every layout and typography measurement from font_size
+// so changing the font size rescales the entire UI cleanly in integer points.
+Panel_Metrics :: struct {
+	font_size:        f32,
+	font_header:      f32,
+	font_label:       f32,
+	font_settings:    f32,
+	unit:             f32,
+	panel_width:      f32,
+	min_height:       f32,
+	max_height:       f32,
+	header_height:    f32,
+	labels_height:    f32,
+	row_height:       f32,
+	row_stride:       f32,
+	row_gap:          f32,
+	pad_x:            f32,
+	pad_y:            f32,
+	rank_w:           f32,
+	process_rank_w:   f32,
+	cpu_w:            f32,
+	gpu_w:            f32,
+	memory_w:         f32,
+	window_cpu_w:     f32,
+	spark_w:          f32,
+	window_memory_w:  f32,
+	chart_axis_h:     f32,
+	chart_gap:        f32,
+	chart_label_w:    f32,
+	block_pad:        f32,
+	block_gap:        f32,
+	btn_h:            f32,
+	settings_pad_x:   f32,
+	settings_field_w: f32,
+	settings_field_h: f32,
+	settings_seg_w:   f32,
+	settings_seg_h:   f32,
+	settings_check_h: f32,
+	settings_btn_h:   f32,
+	settings_height:  f32,
+}
+
+panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
+	fs := clamp(font_size, f32(FONT_SIZE_MIN), f32(FONT_SIZE_MAX))
+	u := fs / f32(FONT_SIZE_DEFAULT)
+	row_h := math.round(20 * u)
+	header_h := math.round(36 * u)
+	field_h := math.round(26 * u)
+	seg_h := math.round(28 * u)
+	check_h := math.round(22 * u)
+	btn_h := math.round(26 * u)
+	row_sp := math.round(8 * u)
+	sec_sp := math.round(12 * u)
+	check_sp := math.round(3 * u)
+	pad_v := math.round(12 * u)
+	// Exact height for all settings rows + footer + shadow depth.
+	settings_h := header_h + pad_v +
+		field_h + row_sp +
+		field_h + sec_sp +
+		seg_h + row_sp +
+		btn_h + sec_sp +
+		math.round(18 * u) + math.round(4 * u) +
+		5 * check_h + 4 * check_sp +
+		sec_sp + btn_h + pad_v + max(2, math.round(2.5 * u))
+
+	return {
+		font_size        = fs,
+		font_header      = max(9, math.round(fs * 1.15)),
+		font_label       = max(8, math.round(fs * 0.92)),
+		font_settings    = max(9, math.round(fs * 1.10)),
+		unit             = u,
+		panel_width      = math.round(f32(PANEL_WIDTH) * u),
+		min_height       = math.round(f32(PANEL_MIN_HEIGHT) * u),
+		max_height       = math.round(f32(PANEL_MAX_HEIGHT) * u),
+		header_height    = header_h,
+		labels_height    = math.round(20 * u),
+		row_height       = row_h,
+		row_stride       = row_h + 2,
+		row_gap          = max(3, math.round(5 * u)),
+		pad_x            = max(6, math.round(8 * u)),
+		pad_y            = max(4, math.round(6 * u)),
+		rank_w           = math.round(20 * u),
+		process_rank_w   = math.round(30 * u),
+		cpu_w            = math.round(38 * u),
+		gpu_w            = math.round(38 * u),
+		memory_w         = math.round(54 * u),
+		window_cpu_w     = math.round(40 * u),
+		spark_w          = math.round(52 * u),
+		window_memory_w  = math.round(62 * u),
+		chart_axis_h     = math.round(15 * u),
+		chart_gap        = math.round(8 * u),
+		chart_label_w    = math.round(156 * u),
+		block_pad        = math.round(6 * u),
+		block_gap        = math.round(6 * u),
+		btn_h            = math.round(24 * u),
+		settings_pad_x   = math.round(14 * u),
+		settings_field_w = math.round(86 * u),
+		settings_field_h = field_h,
+		settings_seg_w   = math.round(210 * u),
+		settings_seg_h   = seg_h,
+		settings_check_h = check_h,
+		settings_btn_h   = btn_h,
+		settings_height  = settings_h,
+	}
+}
+
+panel_font_size :: proc() -> f32 {
+	raw := FONT_SIZE_DEFAULT
+	if settings.open {
+		raw = settings.draft.font_size
+	} else if ui_state.snapshot != nil {
+		raw = ui_state.snapshot.config.font_size
+	}
+	if raw <= 0 {
+		return f32(FONT_SIZE_DEFAULT)
+	}
+	return f32(clamp(raw, FONT_SIZE_MIN, FONT_SIZE_MAX))
+}
+
+panel_metrics :: proc() -> Panel_Metrics {
+	return panel_metrics_for(panel_font_size())
+}
 
 Panel_Control_Id :: enum u64 {
 	None = 0,
@@ -84,9 +181,9 @@ Panel_Control_Id :: enum u64 {
 	Settings_Theme_System,
 	Settings_Theme_Light,
 	Settings_Theme_Dark,
-	Settings_Scale_Down,
-	Settings_Scale_Reset,
-	Settings_Scale_Up,
+	Settings_Font_Down,
+	Settings_Font_Reset,
+	Settings_Font_Up,
 	Settings_Check_Cpu,
 	Settings_Check_Gpu,
 	Settings_Check_Memory,
@@ -116,7 +213,7 @@ Panel_Layout :: enum {
 }
 
 panel_sized_for: Panel_Layout = .Popover
-panel_sized_scale: f32 = 1.0
+panel_sized_font: f32 = f32(FONT_SIZE_DEFAULT)
 
 Panel :: struct {
 	window:         ^AK.Panel,
@@ -152,16 +249,16 @@ Panel_Columns :: struct {
 
 // Pure maximized block geometry for one group card.
 Panel_Block_Layout :: struct {
-	card:        neo.Rect,
-	rows_col:    neo.Rect,
-	labels_col:  neo.Rect,
-	label_cpu:   neo.Rect,
-	label_mem:   neo.Rect,
-	label_axis:  neo.Rect,
-	chart_col:   neo.Rect,
-	chart_body:  neo.Rect,
-	chart_axis:  neo.Rect,
-	block_rows:  int,
+	card:       neo.Rect,
+	rows_col:   neo.Rect,
+	labels_col: neo.Rect,
+	label_cpu:  neo.Rect,
+	label_mem:  neo.Rect,
+	label_axis: neo.Rect,
+	chart_col:  neo.Rect,
+	chart_body: neo.Rect,
+	chart_axis: neo.Rect,
+	block_rows: int,
 }
 
 panel_process_rank_text :: proc(rank: int) -> string {
@@ -177,12 +274,13 @@ panel_setup_renderer :: proc(layer: ^QC.MetalLayer, device: ^MTL.Device, queue: 
 	if layer == nil || device == nil || queue == nil {
 		return false
 	}
+	m := panel_metrics()
 	panel.layer = layer
 	panel.device = device
 	panel.queue = queue
-	panel.width = PANEL_WIDTH
-	panel.height = PANEL_MIN_HEIGHT
-	panel.scene.theme = panel_theme_for(panel_is_dark())
+	panel.width = m.panel_width
+	panel.height = m.min_height
+	panel.scene.theme = panel_theme_for(panel_is_dark(), m.font_size)
 	panel.scroll = neo.scroll_area_init()
 
 	if !neo.renderer_init(&panel.renderer, device, .BGRA8Unorm, UI_METALLIB) {
@@ -208,33 +306,34 @@ panel_stats :: proc() -> Stat_Selection {
 }
 
 panel_name_chars :: proc(stats: Stat_Selection) -> int {
-	fixed := PANEL_RANK_WIDTH
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	fixed := m.rank_w
 	columns := 0
 	if stats.cpu {
-		fixed += PANEL_STAT_CPU_WIDTH
+		fixed += m.cpu_w
 		columns += 1
 	}
 	if stats.gpu {
-		fixed += PANEL_STAT_GPU_WIDTH
+		fixed += m.gpu_w
 		columns += 1
 	}
 	if stats.memory {
-		fixed += PANEL_STAT_MEMORY_WIDTH
+		fixed += m.memory_w
 		columns += 1
 	}
 	if stats.window_cpu {
-		fixed += PANEL_STAT_WINDOW_CPU_WIDTH + PANEL_SPARK_WIDTH
+		fixed += m.window_cpu_w + m.spark_w
 		columns += 2
 	}
 	if stats.window_memory {
-		fixed += PANEL_STAT_WINDOW_MEMORY_WIDTH
+		fixed += m.window_memory_w
 		columns += 1
 	}
-	gaps := f32(columns + 1) * PANEL_ROW_GAP
+	gaps := f32(columns + 1) * m.row_gap
 	// Reserve padding, shadow depth, and scrollbar gutter so elided names never
 	// collide with the stat columns.
-	usable := f32(PANEL_WIDTH) - PANEL_PADDING_X * 2 - neo.SCROLL_GUTTER - 12 - 4 - fixed - gaps
-	return max(12, int(usable / (PANEL_FONT_SIZE * 0.5)) - 1)
+	usable := m.panel_width - m.pad_x * 2 - neo.SCROLL_GUTTER - 12 - 3 - fixed - gaps
+	return max(12, int(usable / (m.font_size * 0.5)) - 1)
 }
 
 // --------------------------------------------------------------- pure layout
@@ -247,65 +346,63 @@ panel_block_rows :: proc(row_count: int) -> int {
 	return max(PANEL_CHART_MIN_ROWS, row_count)
 }
 
-panel_compute_columns :: proc(bounds: neo.Rect, stats: Stat_Selection, show_spark: bool) -> Panel_Columns {
+panel_compute_columns :: proc(bounds: neo.Rect, stats: Stat_Selection, show_spark: bool, m: Panel_Metrics) -> Panel_Columns {
 	cols: Panel_Columns
-	// Place fixed stat columns from the right edge inward; everything between
-	// rank and the first stat belongs to Process.
 	right := bounds.x + bounds.w
 	if stats.window_memory {
-		right -= PANEL_STAT_WINDOW_MEMORY_WIDTH
-		cols.window_memory = {right, bounds.y, PANEL_STAT_WINDOW_MEMORY_WIDTH, bounds.h}
-		right -= PANEL_ROW_GAP
+		right -= m.window_memory_w
+		cols.window_memory = {right, bounds.y, m.window_memory_w, bounds.h}
+		right -= m.row_gap
 	}
 	if stats.window_cpu {
 		if show_spark {
-			right -= PANEL_SPARK_WIDTH
-			cols.spark = {right, bounds.y, PANEL_SPARK_WIDTH, bounds.h}
-			right -= PANEL_ROW_GAP
+			right -= m.spark_w
+			cols.spark = {right, bounds.y, m.spark_w, bounds.h}
+			right -= m.row_gap
 		}
-		right -= PANEL_STAT_WINDOW_CPU_WIDTH
-		cols.window_cpu = {right, bounds.y, PANEL_STAT_WINDOW_CPU_WIDTH, bounds.h}
-		right -= PANEL_ROW_GAP
+		right -= m.window_cpu_w
+		cols.window_cpu = {right, bounds.y, m.window_cpu_w, bounds.h}
+		right -= m.row_gap
 	}
 	if stats.memory {
-		right -= PANEL_STAT_MEMORY_WIDTH
-		cols.memory = {right, bounds.y, PANEL_STAT_MEMORY_WIDTH, bounds.h}
-		right -= PANEL_ROW_GAP
+		right -= m.memory_w
+		cols.memory = {right, bounds.y, m.memory_w, bounds.h}
+		right -= m.row_gap
 	}
 	if stats.gpu {
-		right -= PANEL_STAT_GPU_WIDTH
-		cols.gpu = {right, bounds.y, PANEL_STAT_GPU_WIDTH, bounds.h}
-		right -= PANEL_ROW_GAP
+		right -= m.gpu_w
+		cols.gpu = {right, bounds.y, m.gpu_w, bounds.h}
+		right -= m.row_gap
 	}
 	if stats.cpu {
-		right -= PANEL_STAT_CPU_WIDTH
-		cols.cpu = {right, bounds.y, PANEL_STAT_CPU_WIDTH, bounds.h}
-		right -= PANEL_ROW_GAP
+		right -= m.cpu_w
+		cols.cpu = {right, bounds.y, m.cpu_w, bounds.h}
+		right -= m.row_gap
 	}
 
-	cols.rank = {bounds.x, bounds.y, PANEL_RANK_WIDTH, bounds.h}
-	name_x := cols.rank.x + cols.rank.w + PANEL_ROW_GAP
+	cols.rank = {bounds.x, bounds.y, m.rank_w, bounds.h}
+	name_x := cols.rank.x + cols.rank.w + m.row_gap
 	cols.name = {name_x, bounds.y, max(24, right - name_x), bounds.h}
 	return cols
 }
 
-panel_compute_block_layout :: proc(x, y, width: f32, row_count: int) -> Panel_Block_Layout {
+panel_compute_block_layout :: proc(x, y, width: f32, row_count: int, m: Panel_Metrics) -> Panel_Block_Layout {
 	block_rows := panel_block_rows(row_count)
-	inner_height := f32(block_rows) * PANEL_ROW_HEIGHT
-	card_height := inner_height + PANEL_BLOCK_PADDING * 2
-	inner_x := x + PANEL_BLOCK_PADDING
-	inner_y := y + PANEL_BLOCK_PADDING
-	inner_w := max(1, width - PANEL_BLOCK_PADDING * 2)
+	inner_height := f32(block_rows) * m.row_height
+	card_height := inner_height + m.block_pad * 2
+	inner_x := x + m.block_pad
+	inner_y := y + m.block_pad
+	inner_w := max(1, width - m.block_pad * 2)
 
 	chart_w := panel_chart_column_width(inner_w)
-	label_w := PANEL_CHART_LABEL_WIDTH
-	rows_w := max(120, inner_w - chart_w - label_w - PANEL_CHART_GAP * 2)
+	label_w := m.chart_label_w
+	rows_w := max(120, inner_w - chart_w - label_w - m.chart_gap * 2)
 
 	rows_col := neo.Rect{inner_x, inner_y, rows_w, inner_height}
-	labels_col := neo.Rect{rows_col.x + rows_col.w + PANEL_CHART_GAP, inner_y, label_w, inner_height}
-	chart_col := neo.Rect{labels_col.x + labels_col.w + PANEL_CHART_GAP, inner_y, chart_w, inner_height}
+	labels_col := neo.Rect{rows_col.x + rows_col.w + m.chart_gap, inner_y, label_w, inner_height}
+	chart_col := neo.Rect{labels_col.x + labels_col.w + m.chart_gap, inner_y, chart_w, inner_height}
 
-	body_h := max(4, inner_height - PANEL_CHART_AXIS_HEIGHT)
+	body_h := max(4, inner_height - m.chart_axis_h)
 	half_h := body_h / 2
 
 	return {
@@ -314,10 +411,10 @@ panel_compute_block_layout :: proc(x, y, width: f32, row_count: int) -> Panel_Bl
 		labels_col = labels_col,
 		label_cpu  = {labels_col.x, inner_y, label_w, half_h},
 		label_mem  = {labels_col.x, inner_y + half_h, label_w, half_h},
-		label_axis = {labels_col.x, inner_y + body_h, label_w, PANEL_CHART_AXIS_HEIGHT},
+		label_axis = {labels_col.x, inner_y + body_h, label_w, m.chart_axis_h},
 		chart_col  = chart_col,
 		chart_body = {chart_col.x, inner_y, chart_w, body_h},
-		chart_axis = {chart_col.x, inner_y + body_h, chart_w, PANEL_CHART_AXIS_HEIGHT},
+		chart_axis = {chart_col.x, inner_y + body_h, chart_w, m.chart_axis_h},
 		block_rows = block_rows,
 	}
 }
@@ -342,19 +439,6 @@ panel_window_seconds :: proc() -> f64 {
 
 // --------------------------------------------------------------- sizing
 
-panel_ui_scale :: proc() -> f32 {
-	raw := f64(1.0)
-	if settings.open {
-		raw = settings.draft.ui_scale
-	} else if ui_state.snapshot != nil {
-		raw = ui_state.snapshot.config.ui_scale
-	}
-	if raw <= 0 {
-		return 1.0
-	}
-	return f32(clamp(raw, UI_SCALE_MIN, UI_SCALE_MAX))
-}
-
 panel_content_changed :: proc() {
 	layout := Panel_Layout.Popover
 	switch {
@@ -363,20 +447,20 @@ panel_content_changed :: proc() {
 	case settings.open:
 		layout = .Settings
 	}
-	scale := panel_ui_scale()
-	if panel_window.visible && layout == panel_sized_for && abs(scale - panel_sized_scale) < 0.001 {
+	m := panel_metrics()
+	if panel_window.visible && layout == panel_sized_for && abs(m.font_size - panel_sized_font) < 0.01 {
 		panel_draw()
 		return
 	}
 	panel_sized_for = layout
-	panel_sized_scale = scale
+	panel_sized_font = m.font_size
 	switch layout {
 	case .Maximized:
 		panel_set_size(panel_maximized_width(), panel_maximized_height())
 	case .Settings:
-		panel_set_size(math.round(f32(PANEL_WIDTH) * scale), math.round(panel_settings_height() * scale))
+		panel_set_size(m.panel_width, m.settings_height)
 	case .Popover:
-		panel_set_size(math.round(f32(PANEL_WIDTH) * scale), math.round(panel_popover_height() * scale))
+		panel_set_size(m.panel_width, panel_popover_height(m))
 	}
 	panel_draw()
 	panel_check_geometry("content_changed")
@@ -400,7 +484,7 @@ panel_maximized_height :: proc() -> f32 {
 	return f32(f64(frame.size.height) - PANEL_MAXIMIZED_MARGIN * 2)
 }
 
-panel_popover_height :: proc() -> f32 {
+panel_popover_height :: proc(m: Panel_Metrics) -> f32 {
 	rows := panel_rows()
 	data_rows := 0
 	for row in rows {
@@ -411,23 +495,19 @@ panel_popover_height :: proc() -> f32 {
 	if data_rows == 0 {
 		data_rows = 1
 	}
-	chrome := PANEL_HEADER_HEIGHT + PANEL_LABELS_HEIGHT + PANEL_PADDING_Y * 2 + 12
+	chrome := m.header_height + m.labels_height + m.pad_y * 2 + 12
 	return clamp(
-		chrome + f32(data_rows) * (PANEL_ROW_HEIGHT + 2),
-		PANEL_MIN_HEIGHT,
-		PANEL_MAX_HEIGHT,
+		chrome + f32(data_rows) * m.row_stride,
+		m.min_height,
+		m.max_height,
 	)
 }
 
-panel_settings_height :: proc() -> f32 {
-	return SETTINGS_PANEL_HEIGHT
-}
-
 panel_settings_resized :: proc() {
-	scale := panel_ui_scale()
+	m := panel_metrics()
 	panel_sized_for = .Settings
-	panel_sized_scale = scale
-	panel_set_size(math.round(f32(PANEL_WIDTH) * scale), math.round(panel_settings_height() * scale))
+	panel_sized_font = m.font_size
+	panel_set_size(m.panel_width, m.settings_height)
 	panel_draw()
 }
 
@@ -560,8 +640,7 @@ panel_handle_scroll :: proc(point, delta: neo.Point) {
 	if settings.open {
 		return
 	}
-	ui := panel_ui_scale()
-	viewport_clip := neo.Rect{0, 0, panel.width / ui, panel.height / ui}
+	viewport_clip := neo.Rect{0, 0, panel.width, panel.height}
 	_ = neo.scroll_area_wheel(&panel.scroll, viewport_clip, point, delta)
 	panel_mark_dirty()
 }
@@ -630,9 +709,7 @@ panel_draw :: proc() {
 
 	rows := panel_rows()
 	now := panel_now_s()
-	ui := panel_ui_scale()
-	logical_size := neo.Point{max(1, panel.width / ui), max(1, panel.height / ui)}
-	panel_compose_scene(&panel.scene, logical_size, rows, panel_mode, panel_is_dark(), now)
+	panel_compose_scene(&panel.scene, {panel.width, panel.height}, rows, panel_mode, panel_is_dark(), now, panel_font_size())
 
 	command_buffer := panel.queue->commandBuffer()
 	if command_buffer == nil {
@@ -651,7 +728,7 @@ panel_draw :: proc() {
 	}
 	drawable_size := panel.layer->drawableSize()
 	target_px := [2]uint{max(1, uint(math.round(f64(drawable_size.width)))), max(1, uint(math.round(f64(drawable_size.height))))}
-	if !neo.encode(&panel.renderer, &panel.scene, encoder, scale * ui, target_pixels = target_px) {
+	if !neo.encode(&panel.renderer, &panel.scene, encoder, scale, target_pixels = target_px) {
 		fmt.eprintln("[panel] neo encode failed (overflow=%v, draws=%d, items=%d)\n", panel.scene.overflow, panel.scene.draw_count, panel.scene.item_count)
 	}
 	encoder->endEncoding()
@@ -665,8 +742,8 @@ panel_draw :: proc() {
 	panel_check_geometry("draw")
 }
 
-// panel_compose_scene builds one complete neo.Scene frame. Pure wrt Metal/AppKit
-// so panel_test.odin can exercise the full scene headlessly.
+// panel_compose_scene builds one complete neo.Scene frame at native points for
+// the given font_size.
 panel_compose_scene :: proc(
 	scene: ^neo.Scene,
 	size: neo.Point,
@@ -674,8 +751,10 @@ panel_compose_scene :: proc(
 	mode: Panel_Mode,
 	dark: bool,
 	now_s: f64,
+	font_size: f32 = f32(FONT_SIZE_DEFAULT),
 ) {
-	scene.theme = panel_theme_for(dark)
+	m := panel_metrics_for(font_size)
+	scene.theme = panel_theme_for(dark, m.font_size)
 	t := scene.theme
 	neo.begin_frame(scene, size, {0, 0, 0, 0}, animation_time_s = now_s)
 
@@ -684,9 +763,9 @@ panel_compose_scene :: proc(
 	neo.panel(scene, card, t.canvas, raised = true)
 
 	if settings.open && mode == .Popover {
-		panel_draw_settings_view(scene, card)
+		panel_draw_settings_view(scene, card, m)
 	} else {
-		panel_draw_monitor_view(scene, card, rows, mode, now_s)
+		panel_draw_monitor_view(scene, card, rows, mode, now_s, m)
 	}
 
 	_ = neo.end_frame(scene)
@@ -701,61 +780,79 @@ panel_header_title :: proc(rows: []Ui_Row) -> string {
 	return "Activity Monitor"
 }
 
-panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, mode: Panel_Mode, show_controls: bool) {
+// panel_button draws a neo button face with a crisp label at our exact font size.
+panel_button :: proc(
+	scene: ^neo.Scene,
+	id: neo.Id,
+	bounds: neo.Rect,
+	title: string,
+	fill: neo.Color,
+	font_size: f32,
+	disabled := false,
+) {
 	t := scene.theme
-	bar := neo.Rect{card.x + t.border, card.y + t.border, max(1, card.w - t.border * 2), PANEL_HEADER_HEIGHT - t.border}
+	if face, ok := neo.button_face(scene, id, bounds, title, fill, disabled = disabled); ok {
+		ink := t.muted if disabled else t.ink
+		caption := neo.Rect{face.x + 4, face.y, max(1, face.w - 8), face.h}
+		neo.label(scene, caption, title, font_size, ink, .Semibold, .Center, fit = true)
+	}
+}
+
+panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics) {
+	t := scene.theme
+	bar := neo.Rect{card.x + t.border, card.y + t.border, max(1, card.w - t.border * 2), m.header_height - t.border}
 	panel.header_bar = bar
 
-	// Top header strip tinted lavender (matching hw_neobrutalism chrome).
 	header_fill := t.lavender
 	neo.rounded_rect(scene, bar, header_fill, max(0, t.radius - t.border))
-	// Square off the bottom corners of the header strip and draw the ink divider.
 	square_h := min(t.radius, bar.h / 2)
 	neo.rounded_rect(scene, {bar.x, bar.y + bar.h - square_h, bar.w, square_h}, header_fill, 0)
-	neo.rounded_rect(scene, {card.x, card.y + PANEL_HEADER_HEIGHT - t.border, card.w, t.border}, t.outline, 0)
+	neo.rounded_rect(scene, {card.x, card.y + m.header_height - t.border, card.w, t.border}, t.outline, 0)
 
-	btn_h := f32(28)
+	btn_h := m.btn_h
 	btn_y := bar.y + (bar.h - btn_h) / 2
-	gap := f32(6)
-	right := bar.x + bar.w - PANEL_PADDING_X
+	gap := max(4, math.round(5 * m.unit))
+	right := bar.x + bar.w - m.pad_x
+	btn_font := m.font_size
 
 	if show_controls {
 		if mode == .Popover {
-			settings_w := f32(78)
+			settings_w := math.round(62 * m.unit)
 			right -= settings_w
-			neo.button(scene, neo.Id(Panel_Control_Id.Settings), {right, btn_y, settings_w, btn_h}, "Settings", t.peach, fit = true)
+			panel_button(scene, neo.Id(Panel_Control_Id.Settings), {right, btn_y, settings_w, btn_h}, "Settings", t.peach, btn_font)
 			right -= gap
 
-			max_w := f32(82)
+			max_w := math.round(66 * m.unit)
 			right -= max_w
-			neo.button(scene, neo.Id(Panel_Control_Id.Maximize), {right, btn_y, max_w, btn_h}, "Maximize", t.blue, fit = true)
+			panel_button(scene, neo.Id(Panel_Control_Id.Maximize), {right, btn_y, max_w, btn_h}, "Maximize", t.blue, btn_font)
 			right -= gap
 		} else {
-			restore_w := f32(76)
+			restore_w := math.round(62 * m.unit)
 			right -= restore_w
-			neo.button(scene, neo.Id(Panel_Control_Id.Restore), {right, btn_y, restore_w, btn_h}, "Restore", t.blue, fit = true)
+			panel_button(scene, neo.Id(Panel_Control_Id.Restore), {right, btn_y, restore_w, btn_h}, "Restore", t.blue, btn_font)
 			right -= gap
 		}
 
-		dock_w := f32(70)
+		dock_w := math.round(56 * m.unit)
 		right -= dock_w
 		dock_label := "Docked" if panel_docked else "Dock"
-		neo.toggle_button(scene, neo.Id(Panel_Control_Id.Dock), {right, btn_y, dock_w, btn_h}, dock_label, panel_docked)
+		dock_fill := t.mint if panel_docked else t.paper
+		panel_button(scene, neo.Id(Panel_Control_Id.Dock), {right, btn_y, dock_w, btn_h}, dock_label, dock_fill, btn_font)
 		right -= gap
 
-		sort_w := f32(56)
+		sort_w := math.round(44 * m.unit)
 		right -= sort_w
-		neo.button(scene, neo.Id(Panel_Control_Id.Sort), {right, btn_y, sort_w, btn_h}, "Sort", t.paper, fit = true)
+		panel_button(scene, neo.Id(Panel_Control_Id.Sort), {right, btn_y, sort_w, btn_h}, "Sort", t.paper, btn_font)
 		right -= gap
 
-		copy_w := f32(58)
+		copy_w := math.round(46 * m.unit)
 		right -= copy_w
-		neo.button(scene, neo.Id(Panel_Control_Id.Copy), {right, btn_y, copy_w, btn_h}, "Copy", t.paper, fit = true)
+		panel_button(scene, neo.Id(Panel_Control_Id.Copy), {right, btn_y, copy_w, btn_h}, "Copy", t.paper, btn_font)
 		right -= gap
 	}
 
-	title_rect := neo.Rect{bar.x + PANEL_PADDING_X, bar.y, max(40, right - (bar.x + PANEL_PADDING_X)), bar.h}
-	neo.label(scene, title_rect, title, 14, t.ink, .Bold, .Left, fit = true)
+	title_rect := neo.Rect{bar.x + m.pad_x, bar.y, max(40, right - (bar.x + m.pad_x)), bar.h}
+	neo.label(scene, title_rect, title, m.font_header, t.ink, .Bold, .Left, fit = true)
 }
 
 panel_draw_monitor_view :: proc(
@@ -764,50 +861,47 @@ panel_draw_monitor_view :: proc(
 	rows: []Ui_Row,
 	mode: Panel_Mode,
 	now_s: f64,
+	m: Panel_Metrics,
 ) {
 	t := scene.theme
 	stats := panel_stats()
-	panel_draw_header_bar(scene, card, panel_header_title(rows), mode, show_controls = true)
+	panel_draw_header_bar(scene, card, panel_header_title(rows), mode, show_controls = true, m = m)
 
-	// Column labels strip right under the header bar.
-	labels_y := card.y + PANEL_HEADER_HEIGHT + 4
+	labels_y := card.y + m.header_height + 4
 	list_bounds := neo.Rect{
-		card.x + PANEL_PADDING_X,
-		labels_y + PANEL_LABELS_HEIGHT + 4,
-		max(44, card.w - PANEL_PADDING_X * 2),
-		max(44, card.y + card.h - (labels_y + PANEL_LABELS_HEIGHT + 4) - PANEL_PADDING_Y),
+		card.x + m.pad_x,
+		labels_y + m.labels_height + 4,
+		max(44, card.w - m.pad_x * 2),
+		max(44, card.y + card.h - (labels_y + m.labels_height + 4) - m.pad_y),
 	}
 
-	content_height := panel_measure_list_height(rows, mode)
+	content_height := panel_measure_list_height(rows, mode, m)
 	// Width 0 disables horizontal scrolling so a vertical scrollbar never triggers a horizontal one.
 	neo.scroll_area_layout(scene, &panel.scroll, list_bounds, {0, content_height}, scrollbars = .Auto)
 
-	// Draw labels aligned to the scroll viewport width (so labels line up with
-	// rows even when the vertical scrollbar gutter is visible).
-	labels_strip := neo.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, PANEL_LABELS_HEIGHT}
-	neo.rounded_rect(scene, labels_strip, t.track, 6, t.outline, 1)
+	labels_strip := neo.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, m.labels_height}
+	neo.rounded_rect(scene, labels_strip, t.track, max(4, math.round(5 * m.unit)), t.outline, 1)
 	if mode == .Maximized {
-		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS)
+		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS, m)
 		row_labels_rect := neo.Rect{sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h}
-		panel_draw_stat_labels(scene, row_labels_rect, stats, show_spark = false)
-		neo.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, "CPU / Memory trend", 11, t.muted, .Semibold, .Center)
+		panel_draw_stat_labels(scene, row_labels_rect, stats, show_spark = false, m = m)
+		neo.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, "CPU / Memory trend", m.font_label, t.muted, .Semibold, .Center)
 	} else {
 		inner_labels := neo.Rect{labels_strip.x + 6, labels_strip.y, max(1, labels_strip.w - 12), labels_strip.h}
-		panel_draw_stat_labels(scene, inner_labels, stats, show_spark = true)
+		panel_draw_stat_labels(scene, inner_labels, stats, show_spark = true, m = m)
 	}
 
-	// Scrollable body.
 	neo.scroll_area_surface(scene, &panel.scroll, LIST_SCROLL_IDS, "Process list", now_s = now_s)
 	neo.begin_clip(scene, panel.scroll.viewport)
 	if mode == .Maximized {
-		panel_draw_maximized_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats)
+		panel_draw_maximized_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
 	} else {
-		panel_draw_popover_rows(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats)
+		panel_draw_popover_rows(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
 	}
 	neo.end_clip(scene)
 }
 
-panel_measure_list_height :: proc(rows: []Ui_Row, mode: Panel_Mode) -> f32 {
+panel_measure_list_height :: proc(rows: []Ui_Row, mode: Panel_Mode, m: Panel_Metrics) -> f32 {
 	if mode == .Popover {
 		count := 0
 		for row in rows {
@@ -815,9 +909,8 @@ panel_measure_list_height :: proc(rows: []Ui_Row, mode: Panel_Mode) -> f32 {
 				count += 1
 			}
 		}
-		return max(PANEL_ROW_HEIGHT, f32(count) * (PANEL_ROW_HEIGHT + 2))
+		return max(m.row_height, f32(count) * m.row_stride)
 	}
-	// Maximized mode: sum of group block cards.
 	total: f32 = 0
 	index := 0
 	blocks := 0
@@ -832,38 +925,38 @@ panel_measure_list_height :: proc(rows: []Ui_Row, mode: Panel_Mode) -> f32 {
 		}
 		block_rows := panel_block_rows(end - index)
 		if blocks > 0 {
-			total += PANEL_BLOCK_GAP
+			total += m.block_gap
 		}
-		total += f32(block_rows) * PANEL_ROW_HEIGHT + PANEL_BLOCK_PADDING * 2
+		total += f32(block_rows) * m.row_height + m.block_pad * 2
 		blocks += 1
 		index = end
 	}
-	return max(PANEL_ROW_HEIGHT, total)
+	return max(m.row_height, total)
 }
 
-panel_draw_stat_labels :: proc(scene: ^neo.Scene, bounds: neo.Rect, stats: Stat_Selection, show_spark: bool) {
+panel_draw_stat_labels :: proc(scene: ^neo.Scene, bounds: neo.Rect, stats: Stat_Selection, show_spark: bool, m: Panel_Metrics) {
 	t := scene.theme
-	cols := panel_compute_columns(bounds, stats, show_spark)
+	cols := panel_compute_columns(bounds, stats, show_spark, m)
 	window := panel_window_text(panel_window_seconds())
-	neo.label(scene, cols.rank, "#", 11, t.muted, .Semibold, .Right)
-	neo.label(scene, cols.name, "Process", 11, t.muted, .Semibold, .Left)
+	neo.label(scene, cols.rank, "#", m.font_label, t.muted, .Semibold, .Right)
+	neo.label(scene, cols.name, "Process", m.font_label, t.muted, .Semibold, .Left)
 	if stats.cpu {
-		neo.label(scene, cols.cpu, "CPU", 11, t.muted, .Semibold, .Right)
+		neo.label(scene, cols.cpu, "CPU", m.font_label, t.muted, .Semibold, .Right)
 	}
 	if stats.gpu {
-		neo.label(scene, cols.gpu, "GPU", 11, t.muted, .Semibold, .Right)
+		neo.label(scene, cols.gpu, "GPU", m.font_label, t.muted, .Semibold, .Right)
 	}
 	if stats.memory {
-		neo.label(scene, cols.memory, "Memory", 11, t.muted, .Semibold, .Right)
+		neo.label(scene, cols.memory, "Memory", m.font_label, t.muted, .Semibold, .Right)
 	}
 	if stats.window_cpu {
-		neo.label(scene, cols.window_cpu, fmt.tprintf("%s CPU", window), 11, t.muted, .Semibold, .Right, fit = true)
+		neo.label(scene, cols.window_cpu, fmt.tprintf("%s CPU", window), m.font_label, t.muted, .Semibold, .Right, fit = true)
 		if show_spark {
-			neo.label(scene, cols.spark, "Trend", 11, t.muted, .Semibold, .Center)
+			neo.label(scene, cols.spark, "Trend", m.font_label, t.muted, .Semibold, .Center)
 		}
 	}
 	if stats.window_memory {
-		neo.label(scene, cols.window_memory, "Mem change", 11, t.muted, .Semibold, .Right, fit = true)
+		neo.label(scene, cols.window_memory, "Mem change", m.font_label, t.muted, .Semibold, .Right, fit = true)
 	}
 }
 
@@ -873,9 +966,9 @@ panel_rank_row_fill :: proc(row: Ui_Row, t: neo.Theme) -> (fill: neo.Color, has_
 	}
 	switch row.rank {
 	case 1:
-		return t.danger, true, 1.2
+		return t.danger, true, 1.0
 	case 2, 3, 4:
-		return t.warning, true, 1.2
+		return t.warning, true, 1.0
 	case:
 		return t.paper, true, 1.0
 	}
@@ -898,19 +991,19 @@ panel_draw_popover_rows :: proc(
 	scroll_y: f32,
 	rows: []Ui_Row,
 	stats: Stat_Selection,
+	m: Panel_Metrics,
 ) {
 	y := viewport.y - scroll_y
-	stride := PANEL_ROW_HEIGHT + 2
 	for row in rows {
 		if row.kind == .Header {
 			continue
 		}
-		row_rect := neo.Rect{viewport.x, y, viewport.w, PANEL_ROW_HEIGHT}
-		y += stride
+		row_rect := neo.Rect{viewport.x, y, viewport.w, m.row_height}
+		y += m.row_stride
 		if row_rect.y + row_rect.h < viewport.y || row_rect.y > viewport.y + viewport.h {
 			continue
 		}
-		panel_draw_data_row(scene, row_rect, row, stats, show_spark = true)
+		panel_draw_data_row(scene, row_rect, row, stats, show_spark = true, m = m)
 	}
 }
 
@@ -920,52 +1013,53 @@ panel_draw_data_row :: proc(
 	row: Ui_Row,
 	stats: Stat_Selection,
 	show_spark: bool,
+	m: Panel_Metrics,
 ) {
 	t := scene.theme
 	if fill, has_fill, border := panel_rank_row_fill(row, t); has_fill {
-		neo.rounded_rect(scene, row_rect, fill, 6, t.outline, border)
+		neo.rounded_rect(scene, row_rect, fill, max(4, math.round(5 * m.unit)), t.outline, border)
 	}
 	inner := neo.Rect{row_rect.x + 6, row_rect.y, max(1, row_rect.w - 12), row_rect.h}
-	cols := panel_compute_columns(inner, stats, show_spark)
+	cols := panel_compute_columns(inner, stats, show_spark, m)
 
 	rank_color := panel_rank_text_color(row, t)
 	if row.kind == .Group && row.rank > 0 {
-		neo.label(scene, cols.rank, fmt.tprintf("%d", row.rank), PANEL_FONT_SIZE, rank_color, .Bold, .Right)
+		neo.label(scene, cols.rank, fmt.tprintf("%d", row.rank), m.font_size, rank_color, .Bold, .Right)
 	}
 
 	name_rect := cols.name
 	if row.kind == .Process {
-		proc_rank := neo.Rect{name_rect.x, name_rect.y, min(PANEL_PROCESS_RANK_WIDTH, name_rect.w), name_rect.h}
-		neo.label(scene, proc_rank, panel_process_rank_text(row.rank), PANEL_FONT_SIZE, rank_color, .Mono, .Right)
-		shift := proc_rank.w + PANEL_ROW_GAP
+		proc_rank := neo.Rect{name_rect.x, name_rect.y, min(m.process_rank_w, name_rect.w), name_rect.h}
+		neo.label(scene, proc_rank, panel_process_rank_text(row.rank), m.font_size, rank_color, .Mono, .Right)
+		shift := proc_rank.w + m.row_gap
 		name_rect = {name_rect.x + shift, name_rect.y, max(8, name_rect.w - shift), name_rect.h}
 	}
 
 	name_color := t.muted if row.kind == .Note else t.ink
 	name_weight := neo.Weight.Semibold if row.kind == .Group else .Regular
-	neo.label(scene, name_rect, row.name, PANEL_FONT_SIZE, name_color, name_weight, .Left)
+	neo.label(scene, name_rect, row.name, m.font_size, name_color, name_weight, .Left)
 
 	if stats.cpu && row.cpu != "" {
-		neo.label(scene, cols.cpu, row.cpu, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+		neo.label(scene, cols.cpu, row.cpu, m.font_size, t.ink, .Mono, .Right)
 	}
 	if stats.gpu && row.gpu != "" {
-		neo.label(scene, cols.gpu, row.gpu, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+		neo.label(scene, cols.gpu, row.gpu, m.font_size, t.ink, .Mono, .Right)
 	}
 	if stats.memory && row.memory != "" {
-		neo.label(scene, cols.memory, row.memory, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+		neo.label(scene, cols.memory, row.memory, m.font_size, t.ink, .Mono, .Right)
 	}
 	if stats.window_cpu {
 		if row.window_cpu != "" {
-			neo.label(scene, cols.window_cpu, row.window_cpu, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+			neo.label(scene, cols.window_cpu, row.window_cpu, m.font_size, t.ink, .Mono, .Right)
 		}
 		if show_spark && len(row.spark) >= 2 {
-			spark_box := neo.Rect{cols.spark.x, cols.spark.y + 3, cols.spark.w, max(4, cols.spark.h - 6)}
-			neo.rounded_rect(scene, spark_box, t.track, 4)
+			spark_box := neo.Rect{cols.spark.x, cols.spark.y + 2, cols.spark.w, max(4, cols.spark.h - 4)}
+			neo.rounded_rect(scene, spark_box, t.track, 3)
 			panel_draw_series(scene, {spark_box.x + 2, spark_box.y + 2, max(1, spark_box.w - 4), max(2, spark_box.h - 4)}, row.spark, t.focus, PANEL_SPARK_MAX_POINTS, show_baseline = false, show_peak_dot = false)
 		}
 	}
 	if stats.window_memory && row.window_memory != "" {
-		neo.label(scene, cols.window_memory, row.window_memory, PANEL_FONT_SIZE, t.ink, .Mono, .Right)
+		neo.label(scene, cols.window_memory, row.window_memory, m.font_size, t.ink, .Mono, .Right)
 	}
 }
 
@@ -977,6 +1071,7 @@ panel_draw_maximized_blocks :: proc(
 	scroll_y: f32,
 	rows: []Ui_Row,
 	stats: Stat_Selection,
+	m: Panel_Metrics,
 ) {
 	t := scene.theme
 	y := viewport.y - scroll_y
@@ -991,50 +1086,46 @@ panel_draw_maximized_blocks :: proc(
 			end += 1
 		}
 		group_rows := rows[index:end]
-		block := panel_compute_block_layout(viewport.x, y, viewport.w, len(group_rows))
-		y += block.card.h + PANEL_BLOCK_GAP
+		block := panel_compute_block_layout(viewport.x, y, viewport.w, len(group_rows), m)
+		y += block.card.h + m.block_gap
 		index = end
 
 		if block.card.y + block.card.h < viewport.y || block.card.y > viewport.y + viewport.h {
 			continue
 		}
 
-		// Neobrutalist card for the group block.
 		neo.panel(scene, block.card, t.paper, raised = false)
 
-		// Left column: group and process rows.
 		for row, offset in group_rows {
 			row_rect := neo.Rect{
 				block.rows_col.x,
-				block.rows_col.y + f32(offset) * PANEL_ROW_HEIGHT,
+				block.rows_col.y + f32(offset) * m.row_height,
 				block.rows_col.w,
-				PANEL_ROW_HEIGHT,
+				m.row_height,
 			}
-			panel_draw_data_row(scene, row_rect, row, stats, show_spark = false)
+			panel_draw_data_row(scene, row_rect, row, stats, show_spark = false, m = m)
 		}
 
 		group_row := group_rows[0]
-		// Middle column: CPU and Memory current + peak labels.
-		panel_draw_chart_label(scene, block.label_cpu, panel_chart_cpu_text(group_row), panel_chart_peak_cpu_text(group_row))
-		panel_draw_chart_label(scene, block.label_mem, panel_chart_memory_text(group_row), panel_chart_peak_memory_text(group_row))
+		panel_draw_chart_label(scene, block.label_cpu, panel_chart_cpu_text(group_row), panel_chart_peak_cpu_text(group_row), m)
+		panel_draw_chart_label(scene, block.label_mem, panel_chart_memory_text(group_row), panel_chart_peak_memory_text(group_row), m)
 
-		// Right column: chart surface + two series bands + time axis.
-		neo.rounded_rect(scene, block.chart_body, t.track, 6, t.outline, 1)
+		neo.rounded_rect(scene, block.chart_body, t.track, max(4, math.round(5 * m.unit)), t.outline, 1)
 		half_h := block.chart_body.h / 2
 		cpu_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + 3, max(1, block.chart_body.w - 8), max(2, half_h - 4)}
 		mem_band := neo.Rect{block.chart_body.x + 4, block.chart_body.y + half_h + 2, max(1, block.chart_body.w - 8), max(2, half_h - 5)}
 		panel_draw_series(scene, cpu_band, group_row.spark, t.ink, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
 		panel_draw_series(scene, mem_band, group_row.spark_memory, t.focus, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
 
-		neo.label(scene, block.chart_axis, panel_window_text(panel_window_seconds()), 11, t.muted, .Mono, .Left)
-		neo.label(scene, block.chart_axis, "now", 11, t.muted, .Mono, .Right)
+		neo.label(scene, block.chart_axis, panel_window_text(panel_window_seconds()), m.font_label, t.muted, .Mono, .Left)
+		neo.label(scene, block.chart_axis, "now", m.font_label, t.muted, .Mono, .Right)
 	}
 }
 
-panel_draw_chart_label :: proc(scene: ^neo.Scene, bounds: neo.Rect, value, peak: string) {
+panel_draw_chart_label :: proc(scene: ^neo.Scene, bounds: neo.Rect, value, peak: string, m: Panel_Metrics) {
 	t := scene.theme
 	text := fmt.tprintf("%s  %s", value, peak) if peak != "" else value
-	neo.label(scene, bounds, text, 11, t.ink, .Mono, .Right, fit = true)
+	neo.label(scene, bounds, text, m.font_label, t.ink, .Mono, .Right, fit = true)
 }
 
 panel_chart_cpu_text :: proc(row: Ui_Row) -> string {
@@ -1065,9 +1156,6 @@ panel_chart_peak_memory_text :: proc(row: Ui_Row) -> string {
 	return fmt.tprintf("peak %s", format_bytes(row.memory_peak))
 }
 
-// panel_downsample_series reduces a series to at most max_points buckets using
-// max-pooling so spikes and peak positions are preserved while keeping draw
-// command counts bounded well below neo.MAX_DRAWS.
 panel_downsample_series :: proc(series: []f32, out: []f32) -> []f32 {
 	if len(series) == 0 || len(out) == 0 {
 		return nil
@@ -1135,52 +1223,57 @@ panel_draw_series :: proc(
 		y := bounds.y + bounds.h - 1 - sampled[index] * scale
 		next := neo.Point{x, y}
 		if next != prev {
-			neo.stroke_line(scene, prev, next, color, 1.5)
+			neo.stroke_line(scene, prev, next, color, 1.4)
 		}
 		prev = next
 	}
 	if show_peak_dot {
 		dot_x := bounds.x + bounds.w * f32(peak_index) / f32(len(sampled) - 1)
 		dot_y := bounds.y + bounds.h - 1 - sampled[peak_index] * scale
-		neo.rounded_rect(scene, {dot_x - 2.5, dot_y - 2.5, 5, 5}, color, 2.5)
+		neo.rounded_rect(scene, {dot_x - 2, dot_y - 2, 4, 4}, color, 2)
 	}
 }
 
 // --------------------------------------------------------------- settings modal
 
-panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect) {
+panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect, m: Panel_Metrics) {
 	t := scene.theme
-	panel_draw_header_bar(scene, card, "Settings", .Popover, show_controls = false)
+	panel_draw_header_bar(scene, card, "Settings", .Popover, show_controls = false, m = m)
 
-	x := card.x + 16
-	w := max(1, card.w - 32)
-	y := card.y + PANEL_HEADER_HEIGHT + 14
+	x := card.x + m.settings_pad_x
+	w := max(1, card.w - m.settings_pad_x * 2)
+	row_sp := math.round(8 * m.unit)
+	sec_sp := math.round(12 * m.unit)
+	check_sp := math.round(3 * m.unit)
+	pad_v := math.round(12 * m.unit)
+	y := card.y + m.header_height + pad_v
 
 	// History window (minutes)
-	neo.label(scene, {x, y, w - SETTINGS_FIELD_WIDTH - 12, SETTINGS_FIELD_HEIGHT}, "History window (minutes)", 14, t.ink, .Semibold, .Left)
+	neo.label(scene, {x, y, w - m.settings_field_w - 10, m.settings_field_h}, "History window (minutes)", m.font_settings, t.ink, .Semibold, .Left)
 	panel_draw_settings_field(
 		scene,
 		neo.Id(Panel_Control_Id.Settings_Window),
-		{x + w - SETTINGS_FIELD_WIDTH, y, SETTINGS_FIELD_WIDTH, SETTINGS_FIELD_HEIGHT},
+		{x + w - m.settings_field_w, y, m.settings_field_w, m.settings_field_h},
 		"History window (minutes)",
 		.Window,
+		m,
 	)
-	y += SETTINGS_FIELD_HEIGHT + 10
+	y += m.settings_field_h + row_sp
 
 	// Sample interval (seconds)
-	neo.label(scene, {x, y, w - SETTINGS_FIELD_WIDTH - 12, SETTINGS_FIELD_HEIGHT}, "Sample interval (seconds)", 14, t.ink, .Semibold, .Left)
+	neo.label(scene, {x, y, w - m.settings_field_w - 10, m.settings_field_h}, "Sample interval (seconds)", m.font_settings, t.ink, .Semibold, .Left)
 	panel_draw_settings_field(
 		scene,
 		neo.Id(Panel_Control_Id.Settings_Interval),
-		{x + w - SETTINGS_FIELD_WIDTH, y, SETTINGS_FIELD_WIDTH, SETTINGS_FIELD_HEIGHT},
+		{x + w - m.settings_field_w, y, m.settings_field_w, m.settings_field_h},
 		"Sample interval (seconds)",
 		.Interval,
+		m,
 	)
-	y += SETTINGS_FIELD_HEIGHT + 14
+	y += m.settings_field_h + sec_sp
 
 	// Theme segmented control
-	seg_w := f32(252)
-	neo.label(scene, {x, y, w - seg_w - 12, SETTINGS_SEGMENT_HEIGHT}, "Theme", 14, t.ink, .Semibold, .Left)
+	neo.label(scene, {x, y, w - m.settings_seg_w - 10, m.settings_seg_h}, "Theme", m.font_settings, t.ink, .Semibold, .Left)
 	theme_options := [3]neo.Segment{
 		{id = neo.Id(Panel_Control_Id.Settings_Theme_System), title = "System"},
 		{id = neo.Id(Panel_Control_Id.Settings_Theme_Light), title = "Light"},
@@ -1195,76 +1288,76 @@ panel_draw_settings_view :: proc(scene: ^neo.Scene, card: neo.Rect) {
 	neo.segmented(
 		scene,
 		neo.Id(Panel_Control_Id.Settings_Theme_Group),
-		{x + w - seg_w, y, seg_w, SETTINGS_SEGMENT_HEIGHT},
+		{x + w - m.settings_seg_w, y, m.settings_seg_w, m.settings_seg_h},
 		theme_options[:],
 		selected_theme_id,
 		motion = &settings.theme_motion,
 		config = {title = "Theme"},
 	)
-	y += SETTINGS_SEGMENT_HEIGHT + 12
+	y += m.settings_seg_h + row_sp
 
-	// Scale control (- | 100% | +)
-	scale_cur := panel_ui_scale()
-	step_w := f32(34)
-	val_w := f32(72)
-	scale_gap := f32(6)
-	scale_total_w := step_w * 2 + val_w + scale_gap * 2
-	scale_x := x + w - scale_total_w
-	neo.label(scene, {x, y, w - scale_total_w - 12, SETTINGS_BUTTON_HEIGHT}, "Scale", 14, t.ink, .Semibold, .Left)
-	neo.button(
+	// Font size control (- | 10 pt | +)
+	step_w := math.round(28 * m.unit)
+	val_w := math.round(62 * m.unit)
+	step_gap := max(4, math.round(5 * m.unit))
+	font_total_w := step_w * 2 + val_w + step_gap * 2
+	font_x := x + w - font_total_w
+	neo.label(scene, {x, y, w - font_total_w - 10, m.settings_btn_h}, "Font size", m.font_settings, t.ink, .Semibold, .Left)
+	panel_button(
 		scene,
-		neo.Id(Panel_Control_Id.Settings_Scale_Down),
-		{scale_x, y, step_w, SETTINGS_BUTTON_HEIGHT},
+		neo.Id(Panel_Control_Id.Settings_Font_Down),
+		{font_x, y, step_w, m.settings_btn_h},
 		"−",
 		t.paper,
-		disabled = scale_cur <= f32(UI_SCALE_MIN) + 0.001,
+		m.font_settings,
+		disabled = m.font_size <= f32(FONT_SIZE_MIN) + 0.01,
 	)
-	neo.button(
+	panel_button(
 		scene,
-		neo.Id(Panel_Control_Id.Settings_Scale_Reset),
-		{scale_x + step_w + scale_gap, y, val_w, SETTINGS_BUTTON_HEIGHT},
-		fmt.tprintf("%.0f%%", math.round(f64(scale_cur) * 100)),
+		neo.Id(Panel_Control_Id.Settings_Font_Reset),
+		{font_x + step_w + step_gap, y, val_w, m.settings_btn_h},
+		fmt.tprintf("%.0f pt", math.round(f64(m.font_size))),
 		t.paper,
-		fit = true,
+		m.font_settings,
 	)
-	neo.button(
+	panel_button(
 		scene,
-		neo.Id(Panel_Control_Id.Settings_Scale_Up),
-		{scale_x + step_w + val_w + scale_gap * 2, y, step_w, SETTINGS_BUTTON_HEIGHT},
+		neo.Id(Panel_Control_Id.Settings_Font_Up),
+		{font_x + step_w + val_w + step_gap * 2, y, step_w, m.settings_btn_h},
 		"+",
 		t.paper,
-		disabled = scale_cur >= f32(UI_SCALE_MAX) - 0.001,
+		m.font_settings,
+		disabled = m.font_size >= f32(FONT_SIZE_MAX) - 0.01,
 	)
-	y += SETTINGS_BUTTON_HEIGHT + 14
+	y += m.settings_btn_h + sec_sp
 
 	// Columns section
-	neo.label(scene, {x, y, w, 20}, "Columns", 12, t.muted, .Bold, .Left)
-	y += 24
+	neo.label(scene, {x, y, w, math.round(18 * m.unit)}, "Columns", m.font_label, t.muted, .Bold, .Left)
+	y += math.round(18 * m.unit) + math.round(4 * m.unit)
 
-	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Cpu), {x, y, w, SETTINGS_CHECK_HEIGHT}, "CPU", settings.draft.show_cpu)
-	y += SETTINGS_CHECK_HEIGHT + 4
-	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Gpu), {x, y, w, SETTINGS_CHECK_HEIGHT}, "GPU", settings.draft.show_gpu)
-	y += SETTINGS_CHECK_HEIGHT + 4
-	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Memory), {x, y, w, SETTINGS_CHECK_HEIGHT}, "Memory", settings.draft.show_memory)
-	y += SETTINGS_CHECK_HEIGHT + 4
-	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Window_Cpu), {x, y, w, SETTINGS_CHECK_HEIGHT}, "10-minute CPU average", settings.draft.show_window_cpu)
-	y += SETTINGS_CHECK_HEIGHT + 4
-	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Window_Memory), {x, y, w, SETTINGS_CHECK_HEIGHT}, "10-minute memory change", settings.draft.show_window_memory)
-	y += SETTINGS_CHECK_HEIGHT + 16
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Cpu), {x, y, w, m.settings_check_h}, "CPU", settings.draft.show_cpu)
+	y += m.settings_check_h + check_sp
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Gpu), {x, y, w, m.settings_check_h}, "GPU", settings.draft.show_gpu)
+	y += m.settings_check_h + check_sp
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Memory), {x, y, w, m.settings_check_h}, "Memory", settings.draft.show_memory)
+	y += m.settings_check_h + check_sp
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Window_Cpu), {x, y, w, m.settings_check_h}, "10-minute CPU average", settings.draft.show_window_cpu)
+	y += m.settings_check_h + check_sp
+	neo.checkbox(scene, neo.Id(Panel_Control_Id.Settings_Check_Window_Memory), {x, y, w, m.settings_check_h}, "10-minute memory change", settings.draft.show_window_memory)
 
 	// Footer: status message + Cancel / Save buttons
-	save_w := f32(84)
-	cancel_w := f32(84)
-	btn_y := card.y + card.h - SETTINGS_BUTTON_HEIGHT - 14
-	save_rect := neo.Rect{x + w - save_w, btn_y, save_w, SETTINGS_BUTTON_HEIGHT}
-	cancel_rect := neo.Rect{save_rect.x - cancel_w - 8, btn_y, cancel_w, SETTINGS_BUTTON_HEIGHT}
-	msg_rect := neo.Rect{x, btn_y, max(40, cancel_rect.x - x - 12), SETTINGS_BUTTON_HEIGHT}
+	save_w := math.round(70 * m.unit)
+	cancel_w := math.round(70 * m.unit)
+	btn_y := card.y + card.h - m.settings_btn_h - pad_v
+	save_rect := neo.Rect{x + w - save_w, btn_y, save_w, m.settings_btn_h}
+	cancel_rect := neo.Rect{save_rect.x - cancel_w - 8, btn_y, cancel_w, m.settings_btn_h}
+	msg_rect := neo.Rect{x, btn_y, max(40, cancel_rect.x - x - 10), m.settings_btn_h}
 	if settings.message != "" {
 		msg_color := t.invalid if settings.message_is_error else t.muted
-		neo.label(scene, msg_rect, settings.message, 13, msg_color, .Semibold, .Left, fit = true)
+		neo.label(scene, msg_rect, settings.message, m.font_size, msg_color, .Semibold, .Left, fit = true)
 	}
-	neo.button(scene, neo.Id(Panel_Control_Id.Settings_Cancel), cancel_rect, "Cancel", t.paper)
-	neo.button(scene, neo.Id(Panel_Control_Id.Settings_Save), save_rect, "Save", t.mint)
+	panel_button(scene, neo.Id(Panel_Control_Id.Settings_Cancel), cancel_rect, "Cancel", t.paper, m.font_settings)
+	panel_button(scene, neo.Id(Panel_Control_Id.Settings_Save), save_rect, "Save", t.mint, m.font_settings)
 }
 
 panel_draw_settings_field :: proc(
@@ -1273,34 +1366,39 @@ panel_draw_settings_field :: proc(
 	bounds: neo.Rect,
 	title: string,
 	field: Settings_Field,
+	m: Panel_Metrics,
 ) {
 	t := scene.theme
 	text := settings.texts[field]
 	focused := settings.editing.active_field == settings_field_id(field)
 	neo.text_field_surface(scene, id, bounds, title, invalid = settings.message_is_error, filled = len(text) > 0)
 
-	inner := neo.Rect{bounds.x + 10, bounds.y, max(1, bounds.w - 20), bounds.h}
+	inner := neo.Rect{bounds.x + 8, bounds.y, max(1, bounds.w - 16), bounds.h}
 	if focused {
-		// Draw selection highlight if any, then caret.
 		sel_start, sel_end := text_input.selection_bounds(&settings.editing, text)
 		if sel_end > sel_start {
-			x0 := neo.label_advance(scene, text[:sel_start], 14, .Mono).? or_else 0
-			x1 := neo.label_advance(scene, text[:sel_end], 14, .Mono).? or_else x0
-			neo.rounded_rect(scene, {inner.x + x0, bounds.y + 6, max(2, x1 - x0), bounds.h - 12}, t.blue, 3)
+			x0 := neo.label_advance(scene, text[:sel_start], m.font_settings, .Mono).? or_else 0
+			x1 := neo.label_advance(scene, text[:sel_end], m.font_settings, .Mono).? or_else x0
+			neo.rounded_rect(scene, {inner.x + x0, bounds.y + 5, max(2, x1 - x0), bounds.h - 10}, t.blue, 3)
 		}
 		caret := clamp(settings.editing.caret_byte_offset, 0, len(text))
-		caret_x := neo.label_advance(scene, text[:caret], 14, .Mono).? or_else 0
-		neo.rounded_rect(scene, {inner.x + caret_x, bounds.y + 6, 1.5, bounds.h - 12}, t.ink, 0)
+		caret_x := neo.label_advance(scene, text[:caret], m.font_settings, .Mono).? or_else 0
+		neo.rounded_rect(scene, {inner.x + caret_x, bounds.y + 5, 1.5, bounds.h - 10}, t.ink, 0)
 	}
 	if text != "" {
-		neo.label(scene, inner, text, 14, t.ink, .Mono, .Left)
+		neo.label(scene, inner, text, m.font_settings, t.ink, .Mono, .Left)
 	}
 }
 
 // --------------------------------------------------------------- theme
 
-panel_theme_for :: proc(dark: bool) -> neo.Theme {
-	return neo.dark_theme() if dark else neo.default_theme()
+panel_theme_for :: proc(dark: bool, font_size: f32 = f32(FONT_SIZE_DEFAULT)) -> neo.Theme {
+	t := neo.dark_theme() if dark else neo.default_theme()
+	u := clamp(font_size, f32(FONT_SIZE_MIN), f32(FONT_SIZE_MAX)) / f32(FONT_SIZE_DEFAULT)
+	t.radius = max(5, math.round(9 * u))
+	t.border = max(1, math.round(1.4 * u * 2) / 2)
+	t.depth = max(2, math.round(2.5 * u))
+	return t
 }
 
 panel_theme :: proc() -> Theme {
