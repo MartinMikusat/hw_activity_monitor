@@ -47,7 +47,7 @@ run_snapshot :: proc(out_dir: string) -> bool {
 	rows := snapshot_sample_rows()
 	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
 
-	// Popover light & dark
+	// Popover light & dark (full + scrolled to show scrollbar)
 	popover_h := panel_popover_height_for_rows(rows, m)
 	panel.scroll = neo.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_h}, rows, .Popover, false, fmt.tprintf("%s/popover_light.png", out_dir)) {
@@ -55,6 +55,14 @@ run_snapshot :: proc(out_dir: string) -> bool {
 	}
 	panel.scroll = neo.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_h}, rows, .Popover, true, fmt.tprintf("%s/popover_dark.png", out_dir)) {
+		return false
+	}
+	panel.scroll = neo.scroll_area_init()
+	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, 200}, rows, .Popover, false, fmt.tprintf("%s/popover_scroll_light.png", out_dir)) {
+		return false
+	}
+	panel.scroll = neo.scroll_area_init()
+	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, 200}, rows, .Popover, true, fmt.tprintf("%s/popover_scroll_dark.png", out_dir)) {
 		return false
 	}
 

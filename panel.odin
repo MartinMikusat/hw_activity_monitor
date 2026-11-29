@@ -918,6 +918,21 @@ panel_draw_header_bar :: proc(scene: ^neo.Scene, card: neo.Rect, title: string, 
 	neo.label(scene, title_rect, title, m.font_header, t.ink, .Bold, .Left, fit = true)
 }
 
+panel_draw_scrollbar_track :: proc(scene: ^neo.Scene, bounds: neo.Rect, state: neo.Scrollbar_Draw_State, data: rawptr) {
+	t := scene.theme
+	fill := neo.mix_color(t.canvas, t.track, 0.45)
+	outline := panel_rule_color(t, subtle = true)
+	neo.rounded_rect(scene, bounds, fill, state.radius, outline, state.border)
+}
+
+panel_draw_scrollbar_thumb :: proc(scene: ^neo.Scene, bounds: neo.Rect, state: neo.Scrollbar_Draw_State, data: rawptr) {
+	t := scene.theme
+	resting := neo.mix_color(t.canvas, t.outline, 0.40)
+	drag := max(state.press, f32(1) if state.dragging else f32(0))
+	fill := neo.mix_color(neo.mix_color(resting, t.muted, 0.55 * state.hover), t.muted, 0.85 * drag)
+	neo.rounded_rect(scene, bounds, fill, state.radius)
+}
+
 panel_draw_monitor_view :: proc(
 	scene: ^neo.Scene,
 	card: neo.Rect,
@@ -956,7 +971,13 @@ panel_draw_monitor_view :: proc(
 		panel_draw_stat_labels(scene, inner_labels, stats, show_spark = true, m = m)
 	}
 
-	neo.scroll_area_surface(scene, &panel.scroll, LIST_SCROLL_IDS, "Process list", now_s = now_s)
+	scroll_appearance := neo.Scroll_Area_Appearance{
+		scrollbar = {
+			draw_track = panel_draw_scrollbar_track,
+			draw_thumb = panel_draw_scrollbar_thumb,
+		},
+	}
+	neo.scroll_area_surface(scene, &panel.scroll, LIST_SCROLL_IDS, "Process list", now_s = now_s, appearance = scroll_appearance)
 	neo.begin_clip(scene, panel.scroll.viewport)
 	if mode == .Maximized {
 		panel_draw_maximized_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
