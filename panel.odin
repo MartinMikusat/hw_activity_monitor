@@ -1004,7 +1004,7 @@ panel_draw_popover_rows :: proc(
 		if row.kind == .Header {
 			continue
 		}
-		row_rect := neo.Rect{viewport.x, y, viewport.w, m.row_height}
+		row_rect := neo.Rect{viewport.x, y, viewport.w, m.row_stride}
 		y += m.row_stride
 		if row_rect.y + row_rect.h < viewport.y || row_rect.y > viewport.y + viewport.h {
 			continue
@@ -1025,10 +1025,10 @@ panel_draw_data_row :: proc(
 	t := scene.theme
 	if fill, has_fill, bar_color, has_bar := panel_rank_row_fill(row, t); has_fill {
 		neo.rounded_rect(scene, row_rect, fill)
+		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w)
 		if show_bar && has_bar {
 			neo.rounded_rect(scene, {row_rect.x, row_rect.y, 3, row_rect.h}, bar_color)
 		}
-		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w)
 	} else {
 		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w, neo.with_opacity(neo.swiss_rule_color(t), 0.55))
 	}
