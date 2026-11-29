@@ -104,21 +104,25 @@ update_check_and_install :: proc() {
 		log_string(version),
 		log_string(VERSION),
 	))
-	update_restart()
+	update_restart(installed)
 }
 
-// update_restart asks launchd to restart the daemon so the new bundle takes
-// over, then exits. Without a loaded agent the exit is enough: KeepAlive
-// restarts the service.
-update_restart :: proc() {
-	command := fmt.tprintf(
-		"launchctl kickstart -k gui/%d/%s",
-		int(posix.getuid()),
-		LAUNCH_AGENT_LABEL,
-	)
-	process, start_err := os.process_start({command = {"/bin/sh", "-c", command}})
+// update_restart restarts the daemon into the newly swapped bundle. If a legacy
+// LaunchAgent is loaded, launchctl kickstarts it; otherwise (the normal
+// SMAppService / Applications bundle case) it schedules `open -n` right after
+// exit so the new bundle launches automatically.
+update_restart :: proc(installed: string) {
+	target := fmt.tprintf("gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
+	process, start_err := os.process_start({command = {"/bin/launchctl", "kickstart", "-k", target}})
+	kickstarted := false
 	if start_err == nil {
-		_, _ = os.process_wait(process, 10 * time.Second)
+		state, wait_err := os.process_wait(process, 10 * time.Second)
+		kickstarted = wait_err == nil && state.exited && state.exit_code == 0
+	}
+	if !kickstarted && installed != "" {
+		_, _ = os.process_start({
+			command = {"/bin/sh", "-c", "sleep 0.2; /usr/bin/open -n \"$1\"", "relaunch", installed},
+		})
 	}
 	os.exit(0)
 }
