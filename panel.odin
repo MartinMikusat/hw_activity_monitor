@@ -975,7 +975,7 @@ panel_rank_row_fill :: proc(row: Ui_Row, t: neo.Theme) -> (fill: neo.Color, has_
 	case 1:
 		return t.track, true, t.accent, true
 	case 2, 3, 4:
-		return t.paper, true, t.ink, true
+		return t.paper, true, t.orange, true
 	case:
 		return t.paper, true, {}, false
 	}
@@ -986,7 +986,7 @@ panel_rank_text_color :: proc(row: Ui_Row, t: neo.Theme) -> neo.Color {
 	case 1:
 		return t.accent
 	case 2, 3, 4:
-		return t.ink
+		return t.orange
 	case:
 		return t.muted
 	}
@@ -1027,8 +1027,7 @@ panel_draw_data_row :: proc(
 	if fill, has_fill, bar_color, has_bar := panel_rank_row_fill(row, t); has_fill {
 		neo.rounded_rect(scene, row_rect, fill)
 		if show_bar && has_bar {
-			bar_w: f32 = 3 if row.rank == 1 else 2
-			neo.rounded_rect(scene, {row_rect.x, row_rect.y, bar_w, row_rect.h}, bar_color)
+			neo.rounded_rect(scene, {row_rect.x, row_rect.y, 3, row_rect.h}, bar_color)
 		}
 		neo.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w)
 	} else {
@@ -1070,7 +1069,13 @@ panel_draw_data_row :: proc(
 		if show_spark && len(row.spark) >= 2 {
 			spark_box := neo.Rect{cols.spark.x, cols.spark.y + 2, cols.spark.w, max(4, cols.spark.h - 4)}
 			neo.rounded_rect(scene, spark_box, t.track, 0, neo.swiss_rule_color(t), 1)
-			spark_color := t.accent if row.rank == 1 else t.ink
+			spark_color := t.ink
+			switch row.rank {
+			case 1:
+				spark_color = t.accent
+			case 2, 3, 4:
+				spark_color = t.orange
+			}
 			panel_draw_series(scene, {spark_box.x + 2, spark_box.y + 2, max(1, spark_box.w - 4), max(2, spark_box.h - 4)}, row.spark, spark_color, PANEL_SPARK_MAX_POINTS, show_baseline = false, show_peak_dot = false)
 		}
 	}
@@ -1112,8 +1117,7 @@ panel_draw_maximized_blocks :: proc(
 
 		neo.panel(scene, block.card, t.paper, raised = false)
 		if _, _, bar_color, has_bar := panel_rank_row_fill(group_rows[0], t); has_bar {
-			bar_w: f32 = 3 if group_rows[0].rank == 1 else 2
-			neo.rounded_rect(scene, {block.card.x, block.card.y, bar_w, block.card.h}, bar_color)
+			neo.rounded_rect(scene, {block.card.x, block.card.y, 3, block.card.h}, bar_color)
 		}
 
 		for row, offset in group_rows {
