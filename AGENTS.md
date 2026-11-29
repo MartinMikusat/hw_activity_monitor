@@ -9,7 +9,7 @@ reports runaway CPU and memory and never kills anything.
   (outside a `.app`, so it never self-updates and notifications fall back to
   `osascript`), rebuilds on source changes, and restores the agent on exit.
 - UI: `ui.odin` owns the status item and the snapshot model; `panel.odin` owns
-  the `hw_neobrutalism` (`neo`) scene layout, components, and Metal draw call;
+  the `hw_interface` scene layout, components, and Metal draw call;
   `panel_window.odin` owns the NSPanel, CAMetalLayer, docked-mode window
   behavior, input, and the display-link clock. The main thread only draws; `monitor_tick` runs on
   a worker thread (main.odin), builds a `Ui_Snapshot`, and posts it with
@@ -96,12 +96,12 @@ reports runaway CPU and memory and never kills anything.
   `panel_check_geometry` logs a `panel_geometry` event when the window or
   drawable height disagrees with the layout height: that mismatch is the
   signature of a stale frame, and the event keeps the numbers for next time.
-- The panel draws with `hw_neobrutalism` (`neo`: CoreText text, Metal shapes,
+- The panel draws with `hw_interface` (CoreText text, Metal shapes,
   lines, buttons, toggle buttons, checkboxes, segmented controls, text fields,
-  and scroll areas); the build needs the `neo` collection (`../hw_neobrutalism/neo`)
+  and scroll areas); the build needs the `hw_interface` collection (`../hw_interface/hw_interface`)
   and `ui_framework` only for `ui_framework:macos` (`Display_Link`). Do not
   reintroduce AppKit view hierarchies for the panel content. The display link
-  stays paused unless a `neo` animation or scroll is settling.
+  stays paused unless an `hw_interface` animation or scroll is settling.
 - Docked mode (`panel_docked` in `panel_window.odin`, toggled via the header
   `Dock` toggle button or the status menu's "Docked Mode" item) keeps the panel
   open when clicking away to other windows, floats it at `NSFloatingWindowLevel`

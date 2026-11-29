@@ -1,5 +1,5 @@
 // The panel window: a borderless, non-activating NSPanel whose content view is
-// a bare CAMetalLayer. All pixels come from panel.odin (via hw_neobrutalism);
+// a bare CAMetalLayer. All pixels come from panel.odin (via hw_interface);
 // this file owns the surface, the input events, docked-mode window behavior,
 // and the display-link clock.
 //
@@ -14,7 +14,7 @@ import "core:fmt"
 import NS "core:sys/darwin/Foundation"
 import objc "core:sys/darwin/ObjectiveC"
 import AK "vendor:darwin/AppKit"
-import neo "neo:."
+import "hw_interface:."
 import macos "ui_framework:macos"
 import QC "vendor:darwin/QuartzCore"
 import MTL "vendor:darwin/Metal"
@@ -43,7 +43,7 @@ Panel_Window :: struct {
 	last_time:             f64,
 	has_time:              bool,
 	scroll_until:          f64,
-	pointer:               neo.Point, // top-left origin in points
+	pointer:               hw_interface.Point, // top-left origin in points
 	pointer_valid:         bool,
 	pointer_down:          bool,
 	// Docked-mode window dragging and remembered screen position.
@@ -394,7 +394,7 @@ panel_tick :: proc(timestamp: f64) {
 
 	panel_draw()
 
-	if !neo.animations_active(&panel.scene) && timestamp >= panel_window.scroll_until {
+	if !hw_interface.animations_active(&panel.scene) && timestamp >= panel_window.scroll_until {
 		macos.display_link_set_paused(&panel_window.display_link, true)
 	}
 }
@@ -420,7 +420,7 @@ panel_toggle_callback :: proc "c" (self: NS.id, cmd: NS.SEL, sender: NS.id) {
 	panel_window_toggle()
 }
 
-panel_event_point :: proc(event: ^AK.Event) -> (neo.Point, bool) {
+panel_event_point :: proc(event: ^AK.Event) -> (hw_interface.Point, bool) {
 	view := panel_window.view
 	if view == nil {
 		return {}, false
@@ -439,7 +439,7 @@ panel_scroll_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Event) {
 	delta_x := event->scrollingDeltaX()
 	delta_y := event->scrollingDeltaY()
 	// AppKit scrollingDeltaY is positive when scrolling up (content moves down),
-	// whereas neo.Scroll_Area offset increases downward.
+	// whereas hw_interface.Scroll_Area offset increases downward.
 	panel_handle_scroll(point, {-f32(delta_x), -f32(delta_y)})
 	panel_window_begin_scrolling()
 }
@@ -513,7 +513,7 @@ panel_mouse_moved_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Eve
 	panel_handle_neo_event({kind = .Move, point = point, pointer_kind = .Mouse})
 }
 
-panel_map_neo_key :: proc(key_code: u16, shifted: bool) -> neo.Key {
+panel_map_neo_key :: proc(key_code: u16, shifted: bool) -> hw_interface.Key {
 	switch key_code {
 	case 48: return .Backtab if shifted else .Tab
 	case 49: return .Space

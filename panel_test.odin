@@ -4,7 +4,7 @@
 package activity_monitor
 
 import "core:testing"
-import neo "neo:."
+import "hw_interface:."
 
 @(test)
 panel_block_rows_keeps_the_chart_minimum :: proc(t: ^testing.T) {
@@ -155,29 +155,29 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 	rows[1].cpu_peak = 80
 	rows[1].memory_peak = 10 << 20
 
-	scene := new(neo.Scene)
+	scene := new(hw_interface.Scene)
 	defer {
-		neo.scene_destroy(scene)
+		hw_interface.scene_destroy(scene)
 		free(scene)
 	}
 
 	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
 
 	// Popover scene
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	panel_compose_scene(scene, {m.panel_width, 400}, rows, .Popover, dark = false, now_s = 1.0, font_size = m.font_size)
 	testing.expect(t, !scene.overflow, "popover scene overflowed")
 	testing.expect_value(t, panel.scroll.maximum.x, f32(0))
 	has_dock := false
-	for item in neo.controls(scene) {
-		if item.id == neo.Id(Panel_Control_Id.Dock) {
+	for item in hw_interface.controls(scene) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Dock) {
 			has_dock = true
 		}
 	}
 	testing.expect(t, has_dock, "Dock toggle control must be registered")
 
 	// Maximized scene
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	panel_compose_scene(scene, {1400, 900}, rows, .Maximized, dark = true, now_s = 2.0, font_size = m.font_size)
 	testing.expect(t, !scene.overflow, "maximized scene overflowed")
 
@@ -196,14 +196,14 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 	has_save := false
 	has_theme := false
 	has_font := false
-	for item in neo.controls(scene) {
-		if item.id == neo.Id(Panel_Control_Id.Settings_Save) {
+	for item in hw_interface.controls(scene) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Save) {
 			has_save = true
 		}
-		if item.id == neo.Id(Panel_Control_Id.Settings_Theme_Light) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Theme_Light) {
 			has_theme = true
 		}
-		if item.id == neo.Id(Panel_Control_Id.Settings_Font_Down) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Font_Down) {
 			has_font = true
 		}
 	}

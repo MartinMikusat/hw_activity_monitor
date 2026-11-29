@@ -1,6 +1,6 @@
 // The in-panel settings modal: window and interval fields, theme selector,
 // stat column toggles, validation, persistence, and the live config request.
-// panel.odin renders this state with hw_neobrutalism components and routes
+// panel.odin renders this state with hw_interface components and routes
 // activations and keys here.
 
 package activity_monitor
@@ -9,7 +9,7 @@ import "core:fmt"
 import "core:math"
 import AK "vendor:darwin/AppKit"
 import text_input "hw_odin_ui_components:text_input"
-import neo "neo:."
+import "hw_interface:."
 
 Settings_Field :: enum {
 	Window,
@@ -38,7 +38,7 @@ Settings :: struct {
 	original:         Config, // restored on cancel
 	texts:            [Settings_Field]string, // owned field text
 	editing:          text_input.State,
-	theme_motion:     neo.Segment_Motion,
+	theme_motion:     hw_interface.Segment_Motion,
 	message:          string, // owned status line
 	message_is_error: bool,
 }
@@ -266,7 +266,7 @@ settings_key :: proc(event: ^AK.Event) -> bool {
 
 // settings_activate handles a neo control activation for the settings modal;
 // returns true when the id belonged to the modal.
-settings_activate :: proc(id: neo.Id) -> bool {
+settings_activate :: proc(id: hw_interface.Id) -> bool {
 	if !settings.open {
 		return false
 	}

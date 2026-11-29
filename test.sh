@@ -3,11 +3,11 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ODIN_LIBS=$(CDPATH= cd -- "$ROOT/../odin_libraries" && pwd)
-NEO_DIR=$(CDPATH= cd -- "$ROOT/../hw_neobrutalism" && pwd)
+NEO_DIR=$(CDPATH= cd -- "$ROOT/../hw_interface" && pwd)
 BUILD="$ROOT/build"
 mkdir -p "$BUILD"
-if [ ! -s "$BUILD/ui.metallib" ] || [ "$NEO_DIR/neo/ui.metal" -nt "$BUILD/ui.metallib" ]; then
-  xcrun -sdk macosx metal -c "$NEO_DIR/neo/ui.metal" -o "$BUILD/ui.air"
+if [ ! -s "$BUILD/ui.metallib" ] || [ "$NEO_DIR/hw_interface/ui.metal" -nt "$BUILD/ui.metallib" ]; then
+  xcrun -sdk macosx metal -c "$NEO_DIR/hw_interface/ui.metal" -o "$BUILD/ui.air"
   xcrun -sdk macosx metallib "$BUILD/ui.air" -o "$BUILD/ui.metallib"
   rm -f "$BUILD/ui.air"
 fi
@@ -15,7 +15,7 @@ cd "$BUILD"
 
 hw-odin test "$ROOT" \
   -define:ODIN_TEST_THREADS=1 \
-  -collection:neo="$NEO_DIR/neo" \
+  -collection:hw_interface="$NEO_DIR/hw_interface" \
   -collection:ui_framework="$ODIN_LIBS/hw_odin_ui_framework" \
   -collection:hw_odin_ui_components="$ODIN_LIBS/hw_odin_ui_components" \
   -collection:native_update="$ODIN_LIBS/hw_odin_native_update" \

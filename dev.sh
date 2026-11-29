@@ -10,7 +10,7 @@ set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ODIN_LIBS=$(CDPATH= cd -- "$ROOT/../odin_libraries" && pwd)
-NEO_DIR=$(CDPATH= cd -- "$ROOT/../hw_neobrutalism" && pwd)
+NEO_DIR=$(CDPATH= cd -- "$ROOT/../hw_interface" && pwd)
 BUILD="$ROOT/build"
 NAME=hw_activity_monitor
 LABEL=com.halwayland.hw_activity_monitor
@@ -46,7 +46,7 @@ esac
 # Sources only: the build directory holds the binary, dSYM and metallib, which
 # change on every build and would retrigger the watcher forever.
 fingerprint() {
-  find "$ROOT" "$NEO_DIR/neo" "$ODIN_LIBS/hw_odin_ui_framework/macos" "$ODIN_LIBS/hw_odin_ui_components" \
+  find "$ROOT" "$NEO_DIR/hw_interface" "$ODIN_LIBS/hw_odin_ui_framework/macos" "$ODIN_LIBS/hw_odin_ui_components" \
     -path "$BUILD" -prune -o \
     -type f \( -name '*.odin' -o -name '*.m' -o -name '*.h' -o -name '*.metal' -o -name '*.plist' \) \
     -print0 2>/dev/null |

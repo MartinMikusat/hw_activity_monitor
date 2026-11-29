@@ -10,7 +10,7 @@ import "core:strings"
 import NS "core:sys/darwin/Foundation"
 import MTL "vendor:darwin/Metal"
 import stbi "vendor:stb/image"
-import neo "neo:."
+import "hw_interface:."
 
 SNAPSHOT_SCALE :: f32(2)
 
@@ -30,17 +30,17 @@ run_snapshot :: proc(out_dir: string) -> bool {
 		return false
 	}
 
-	renderer := new(neo.Renderer)
+	renderer := new(hw_interface.Renderer)
 	defer free(renderer)
-	if !neo.renderer_init(renderer, device, .BGRA8Unorm, UI_METALLIB) {
+	if !hw_interface.renderer_init(renderer, device, .BGRA8Unorm, UI_METALLIB) {
 		fmt.eprintln("[snapshot] neo renderer_init failed")
 		return false
 	}
-	defer neo.renderer_destroy(renderer)
+	defer hw_interface.renderer_destroy(renderer)
 
-	scene := new(neo.Scene)
+	scene := new(hw_interface.Scene)
 	defer {
-		neo.scene_destroy(scene)
+		hw_interface.scene_destroy(scene)
 		free(scene)
 	}
 
@@ -49,29 +49,29 @@ run_snapshot :: proc(out_dir: string) -> bool {
 
 	// Popover light & dark (full + scrolled to show scrollbar)
 	popover_h := panel_popover_height_for_rows(rows, m)
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_h}, rows, .Popover, false, fmt.tprintf("%s/popover_light.png", out_dir)) {
 		return false
 	}
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_h}, rows, .Popover, true, fmt.tprintf("%s/popover_dark.png", out_dir)) {
 		return false
 	}
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, 200}, rows, .Popover, false, fmt.tprintf("%s/popover_scroll_light.png", out_dir)) {
 		return false
 	}
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, 200}, rows, .Popover, true, fmt.tprintf("%s/popover_scroll_dark.png", out_dir)) {
 		return false
 	}
 
 	// Maximized light & dark
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {1200, 680}, rows, .Maximized, false, fmt.tprintf("%s/maximized_light.png", out_dir)) {
 		return false
 	}
-	panel.scroll = neo.scroll_area_init()
+	panel.scroll = hw_interface.scroll_area_init()
 	if !snapshot_render_scene(device, queue, renderer, scene, {1200, 680}, rows, .Maximized, true, fmt.tprintf("%s/maximized_dark.png", out_dir)) {
 		return false
 	}
@@ -120,9 +120,9 @@ panel_popover_height_for_rows :: proc(rows: []Ui_Row, m: Panel_Metrics) -> f32 {
 snapshot_render_scene :: proc(
 	device: ^MTL.Device,
 	queue: ^MTL.CommandQueue,
-	renderer: ^neo.Renderer,
-	scene: ^neo.Scene,
-	size: neo.Point,
+	renderer: ^hw_interface.Renderer,
+	scene: ^hw_interface.Scene,
+	size: hw_interface.Point,
 	rows: []Ui_Row,
 	mode: Panel_Mode,
 	dark: bool,
@@ -168,12 +168,12 @@ snapshot_render_scene :: proc(
 	if encoder == nil {
 		return false
 	}
-	ok := neo.encode(renderer, scene, encoder, SNAPSHOT_SCALE, target_pixels = {uint(w), uint(h)})
+	ok := hw_interface.encode(renderer, scene, encoder, SNAPSHOT_SCALE, target_pixels = {uint(w), uint(h)})
 	encoder->endEncoding()
 	cmd->commit()
 	cmd->waitUntilCompleted()
 	if !ok {
-		fmt.eprintln("[snapshot] neo.encode failed for", path)
+		fmt.eprintln("[snapshot] hw_interface.encode failed for", path)
 		return false
 	}
 
