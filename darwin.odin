@@ -1,5 +1,4 @@
-// Minimal Objective-C runtime glue for the menu bar UI and notification
-// delivery, mirroring the helper set in hw_calendar/darwin.odin.
+// Objective-C runtime glue for the menu bar UI and notification delivery.
 
 package activity_monitor
 

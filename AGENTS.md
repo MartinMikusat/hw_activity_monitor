@@ -147,7 +147,7 @@ reports runaway CPU and memory and never kills anything.
 - `rules.odin` must stay free of I/O and clocks past the monotonic timestamp
   passed in.
 - Notifications post through `UNUserNotificationCenter` (the Objective-C
-  helpers live in `darwin.odin`, mirroring `hw_calendar/darwin.odin`) and only
+  helpers live in `darwin.odin`) and only
   work from inside the bundle. A bare binary falls back to `osascript`, which
   macOS usually drops; build.sh and test.sh link `-framework Foundation
   -framework UserNotifications` for the class lookups.
