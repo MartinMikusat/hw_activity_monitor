@@ -8,7 +8,7 @@ package activity_monitor
 import "core:fmt"
 import "core:math"
 import AK "vendor:darwin/AppKit"
-import text_input "hw_odin_ui_components:text_input"
+import text_input "hw_interface:text_input"
 import "hw_interface:."
 
 Settings_Field :: enum {

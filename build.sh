@@ -38,7 +38,7 @@ esac
 # notify.odin.
 # shellcheck disable=SC2086
 hw-odin build "$ROOT" $FLAGS \
-  $(odin_collection_flags hw_interface ui_framework hw_odin_ui_components native_update) \
+  $(odin_collection_flags hw_interface native_update) \
   -extra-linker-flags:"-framework AppKit -framework Foundation -framework UserNotifications -framework ServiceManagement -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics" \
   -out:"$BUILD/hw_activity_monitor"
 echo "[hw_activity_monitor] built $BUILD/hw_activity_monitor ($MODE)"

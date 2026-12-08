@@ -3,6 +3,7 @@
 
 package activity_monitor
 
+import "core:c"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -191,7 +192,7 @@ snapshot_render_scene :: proc(
 	}
 
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	written := stbi.write_png(cpath, i32(w), i32(h), 4, raw_data(pixels), i32(bytes_per_row))
+	written := stbi.write_png(cpath, i32(w), i32(h), 4, raw_data(pixels), c.ptrdiff_t(bytes_per_row))
 	if written == 0 {
 		fmt.eprintln("[snapshot] stbi.write_png failed for", path)
 		return false

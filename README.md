@@ -68,7 +68,7 @@ Because the LaunchAgent keeps the process alive, Quit unloads the agent first;
 it stays stopped until you log back in or load the agent again.
 
 The panel is not an AppKit view hierarchy: `panel.odin` lays the list out with
-hw_clay every frame and draws it through the ui_framework renderer (CoreText
+hw_interface every frame and draws it through the hw_interface renderer (CoreText
 text, draw list, Metal) into a borderless non-activating panel backed by a
 CAMetalLayer. Opening and closing animate scale, translation, and opacity in
 the draw list, driven by a display link that stays paused whenever the panel is

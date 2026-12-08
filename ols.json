@@ -2,8 +2,6 @@
     "$schema": "https://raw.githubusercontent.com/DanielGavin/ols/master/misc/ols.schema.json",
     "collections": [
         {"name": "hw_interface", "path": "../hw_interface/hw_interface"},
-        {"name": "ui_framework", "path": "../odin_libraries/hw_odin_ui_framework"},
-        {"name": "hw_odin_ui_components", "path": "../odin_libraries/hw_odin_ui_components"},
         {"name": "native_update", "path": "../odin_libraries/hw_odin_native_update"}
     ],
     "enable_document_symbols": true,

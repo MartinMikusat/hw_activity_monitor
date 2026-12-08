@@ -16,7 +16,7 @@ cd "$BUILD"
 # shellcheck disable=SC2046
 hw-odin test "$ROOT" \
   -define:ODIN_TEST_THREADS=1 \
-  $(odin_collection_flags hw_interface ui_framework hw_odin_ui_components native_update) \
+  $(odin_collection_flags hw_interface native_update) \
   -extra-linker-flags:"-framework AppKit -framework Foundation -framework UserNotifications -framework ServiceManagement -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics"
 "$ROOT/build.sh" release >/dev/null
 echo "[hw_activity_monitor] tests passed"

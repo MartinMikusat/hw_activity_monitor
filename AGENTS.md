@@ -98,8 +98,8 @@ reports runaway CPU and memory and never kills anything.
   signature of a stale frame, and the event keeps the numbers for next time.
 - The panel draws with `hw_interface` (CoreText text, Metal shapes,
   lines, buttons, toggle buttons, checkboxes, segmented controls, text fields,
-  and scroll areas); the build needs the `hw_interface` collection (`../hw_interface/hw_interface`)
-  and `ui_framework` only for `ui_framework:macos` (`Display_Link`). Do not
+  and scroll areas); the build needs the `hw_interface` collection (`../hw_interface/hw_interface`),
+  which also provides the display link (`Display_Link`) and the `text_input` subpackage. Do not
   reintroduce AppKit view hierarchies for the panel content. The display link
   stays paused unless an `hw_interface` animation or scroll is settling.
 - Docked mode (`panel_docked` in `panel_window.odin`, toggled via the header
