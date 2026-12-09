@@ -1,9 +1,9 @@
-// Per-process CPU and memory sampling through libproc. proc_pid_rusage reports
-// cumulative CPU time per process; the delta between two scans divided by the
-// wall time between them gives the CPU actually used since the last scan,
-// instead of the lifetime average that `ps pcpu` reports. The same call reports
-// physical footprint, a level, so memory needs no delta and is correct from the
-// first scan.
+// Per-process CPU and memory sampling through libproc, with a /bin/ps fallback
+// for processes owned by other users (root, _mds_stores, _spotlight,
+// _windowserver) where macOS refuses proc_pid_rusage. Both paths compute CPU as
+// the cumulative-time delta between two scans divided by wall time, rather than
+// the lifetime average that `ps pcpu` reports. Native samples report exact
+// physical footprint; /bin/ps fallback samples report resident memory (RSS).
 //
 // The rusage times are in mach timebase ticks, not nanoseconds: on Apple
 // Silicon one tick is 125/3 ns (24 MHz), so the deltas must be scaled by
@@ -11,7 +11,9 @@
 
 package activity_monitor
 
+import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:sys/darwin"
 import "core:sys/posix"
@@ -28,17 +30,19 @@ Mach_Timebase :: struct {
 }
 
 Sampler :: struct {
-	previous_total: map[posix.pid_t]u64, // pid -> cumulative CPU ticks
-	previous_gpu:   map[posix.pid_t]u64, // pid -> cumulative GPU nanoseconds
-	details:        map[posix.pid_t]Detail_Entry, // pid -> label, read once per process
-	args_buffer:    []byte,
-	last_tick:      time.Tick,
+	previous_total:   map[posix.pid_t]u64, // pid -> cumulative CPU ticks (native rusage)
+	previous_ps:      map[posix.pid_t]f64, // pid -> cumulative CPU seconds (/bin/ps fallback)
+	previous_gpu:     map[posix.pid_t]u64, // pid -> cumulative GPU nanoseconds
+	details:          map[posix.pid_t]Detail_Entry, // pid -> label, read once per process
+	args_buffer:      []byte,
+	last_tick:        time.Tick,
 	ticks_to_seconds: f64,
-	has_previous:   bool,
+	has_previous:     bool,
 }
 
 sampler_destroy :: proc(sampler: ^Sampler) {
 	delete(sampler.previous_total)
+	delete(sampler.previous_ps)
 	delete(sampler.previous_gpu)
 	for _, entry in sampler.details {
 		delete(entry.name)
@@ -83,8 +87,10 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 	gpu_totals := gpu_time_by_pid(context.allocator)
 
 	previous := sampler.previous_total
+	previous_ps := sampler.previous_ps
 	fresh := make(map[posix.pid_t]u64, len(pids), context.allocator)
 	fresh_details := make(map[posix.pid_t]Detail_Entry, len(pids), context.allocator)
+	inaccessible := make(map[posix.pid_t]struct{}, 64, scratch)
 	if sampler.args_buffer == nil {
 		sampler.args_buffer = make([]byte, PROCARGS_BUFFER)
 	}
@@ -98,7 +104,8 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 		pid := posix.pid_t(pid_value)
 		usage: darwin.rusage_info_v0
 		if darwin.proc_pid_rusage(pid, .V0, &usage) != 0 {
-			continue // other users' processes may refuse; they are not ours to alert on
+			inaccessible[pid] = {}
+			continue
 		}
 		path_length := darwin.proc_pidpath(pid, &path_buffer[0], u32(len(path_buffer)))
 		if path_length <= 0 {
@@ -145,6 +152,32 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 		})
 	}
 
+	fresh_ps := make(map[posix.pid_t]f64, len(inaccessible), context.allocator)
+	if len(inaccessible) > 0 {
+		for row in ps_sample_processes(scratch) {
+			if row.pid not_in inaccessible {
+				continue
+			}
+			fraction: f64
+			if old_seconds, found := previous_ps[row.pid]; found && wall_seconds > 0 && row.cpu_seconds >= old_seconds {
+				fraction = (row.cpu_seconds - old_seconds) / wall_seconds
+			}
+			gpu_total := gpu_totals[row.pid]
+			gpu_fraction: f64
+			if old_gpu, found := sampler.previous_gpu[row.pid]; found && wall_seconds > 0 && gpu_total >= old_gpu {
+				gpu_fraction = f64(gpu_total-old_gpu) / 1e9 / wall_seconds
+			}
+			fresh_ps[row.pid] = row.cpu_seconds
+			append(&samples, Process_Sample{
+				pid          = i32(row.pid),
+				name         = strings.clone(row.name, scratch),
+				cpu_fraction = fraction,
+				gpu_fraction = gpu_fraction,
+				memory_bytes = row.rss_bytes,
+			})
+		}
+	}
+
 	for _, entry in sampler.details { // exited processes
 		delete(entry.name)
 		delete(entry.detail)
@@ -152,10 +185,170 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 	delete(sampler.details)
 	sampler.details = fresh_details
 	delete(previous) // counters of exited processes disappear with the old map
+	delete(previous_ps)
 	delete(sampler.previous_gpu)
 	sampler.previous_total = fresh
+	sampler.previous_ps = fresh_ps
 	sampler.previous_gpu = gpu_totals
 	sampler.last_tick = now
 	sampler.has_previous = true
 	return samples[:]
+}
+
+Ps_Row :: struct {
+	pid:         posix.pid_t,
+	rss_bytes:   u64,
+	cpu_seconds: f64,
+	name:        string,
+}
+
+// ps_sample_processes invokes macOS's setuid /bin/ps once to read cumulative
+// CPU time and RSS for processes owned by other users (mds, mds_stores,
+// _spotlight, WindowServer, etc.).
+//
+// Uses os.process_start + posix.waitpid instead of os.process_exec because
+// Odin's process_wait uses kqueue EVFILT_PROC, which macOS refuses with EPERM
+// on setuid-root children like /bin/ps.
+ps_sample_processes :: proc(allocator := context.temp_allocator) -> []Ps_Row {
+	r, w, pipe_err := os.pipe()
+	if pipe_err != nil {
+		return nil
+	}
+	process, start_err := os.process_start({
+		command = {"/bin/ps", "-ax", "-o", "pid=,rss=,time=,comm="},
+		stdout  = w,
+	})
+	os.close(w)
+	if start_err != nil {
+		os.close(r)
+		return nil
+	}
+	stdout, read_err := os.read_entire_file(r, allocator)
+	os.close(r)
+
+	status: i32
+	for {
+		res := posix.waitpid(posix.pid_t(process.pid), &status, {})
+		if res >= 0 {
+			break
+		}
+		if posix.errno() != .EINTR {
+			break
+		}
+	}
+
+	if read_err != nil || !posix.WIFEXITED(status) || posix.WEXITSTATUS(status) != 0 || len(stdout) == 0 {
+		delete(stdout, allocator)
+		return nil
+	}
+	rows := parse_ps_output(string(stdout), allocator)
+	delete(stdout, allocator)
+	return rows
+}
+
+// parse_ps_output parses lines produced by `/bin/ps -ax -o pid=,rss=,time=,comm=`.
+// Returned row names are cloned into allocator so the raw stdout buffer can be freed.
+parse_ps_output :: proc(output: string, allocator := context.temp_allocator) -> []Ps_Row {
+	rows := make([dynamic]Ps_Row, 0, 128, allocator)
+	remaining := output
+	for line in strings.split_lines_iterator(&remaining) {
+		rest := strings.trim_space(line)
+		if rest == "" {
+			continue
+		}
+		pid_tok, after_pid, ok_pid := split_first_field(rest)
+		if !ok_pid {
+			continue
+		}
+		rss_tok, after_rss, ok_rss := split_first_field(after_pid)
+		if !ok_rss {
+			continue
+		}
+		time_tok, comm, ok_time := split_first_field(after_rss)
+		if !ok_time || comm == "" {
+			continue
+		}
+		pid_val, pid_ok := strconv.parse_i64(pid_tok)
+		if !pid_ok || pid_val <= 0 {
+			continue
+		}
+		rss_kib, rss_ok := strconv.parse_u64(rss_tok)
+		if !rss_ok {
+			continue
+		}
+		cpu_seconds, time_ok := parse_ps_time(time_tok)
+		if !time_ok {
+			continue
+		}
+		name := filepath.base(comm)
+		if name == "" || name == "." || name == "/" {
+			continue
+		}
+		append(&rows, Ps_Row{
+			pid         = posix.pid_t(pid_val),
+			rss_bytes   = rss_kib * 1024,
+			cpu_seconds = cpu_seconds,
+			name        = strings.clone(name, allocator),
+		})
+	}
+	return rows[:]
+}
+
+@(private="file")
+split_first_field :: proc(s: string) -> (field, rest: string, ok: bool) {
+	trimmed := strings.trim_left_space(s)
+	if trimmed == "" {
+		return "", "", false
+	}
+	idx := -1
+	for i := 0; i < len(trimmed); i += 1 {
+		if trimmed[i] == ' ' || trimmed[i] == '\t' {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return trimmed, "", true
+	}
+	return trimmed[:idx], strings.trim_left_space(trimmed[idx:]), true
+}
+
+// parse_ps_time parses BSD/POSIX ps cumulative CPU time:
+// MM:SS.cc, MM:SS, HH:MM:SS(.cc), or D-HH:MM:SS(.cc).
+parse_ps_time :: proc(text: string) -> (seconds: f64, ok: bool) {
+	if text == "" {
+		return 0, false
+	}
+	days: f64
+	rest := text
+	if dash := strings.index_byte(rest, '-'); dash >= 0 {
+		d, d_ok := strconv.parse_u64(rest[:dash])
+		if !d_ok {
+			return 0, false
+		}
+		days = f64(d)
+		rest = rest[dash + 1:]
+	}
+	first_colon := strings.index_byte(rest, ':')
+	if first_colon <= 0 {
+		return 0, false
+	}
+	after_first := rest[first_colon + 1:]
+	if second_colon := strings.index_byte(after_first, ':'); second_colon >= 0 {
+		// HH:MM:SS(.cc)
+		h, h_ok := strconv.parse_u64(rest[:first_colon])
+		m, m_ok := strconv.parse_u64(after_first[:second_colon])
+		s, s_ok := strconv.parse_f64(after_first[second_colon + 1:])
+		if !h_ok || !m_ok || !s_ok || s < 0 {
+			return 0, false
+		}
+		return days * 86400 + f64(h) * 3600 + f64(m) * 60 + s, true
+	}
+	// MM:SS(.cc)
+	m, m_ok := strconv.parse_u64(rest[:first_colon])
+	s, s_ok := strconv.parse_f64(after_first)
+	if !m_ok || !s_ok || s < 0 {
+		return 0, false
+	}
+	return days * 86400 + f64(m) * 60 + s, true
 }
