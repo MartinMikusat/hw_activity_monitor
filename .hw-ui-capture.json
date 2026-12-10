@@ -3,7 +3,5 @@
   "binary": "build/hw_activity_monitor-headless",
   "dev_edits_path": ".dev-edits.json",
   "watch_dirs": ["."],
-  "env": {
-    "HW_INTERFACE_DIR": "/Users/martin/.local/state/hw_dev_branches/worktrees/hw_interface/24-dev-live-edit-inspector-and-id-based/hw_interface"
-  }
+  "env": {}
 }
