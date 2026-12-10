@@ -543,3 +543,128 @@ test_ui_stat_ranks_rank_each_column_independently :: proc(t: ^testing.T) {
 	testing.expect_value(t, p20.cpu_rank, 1)
 	testing.expect_value(t, p30.cpu_rank, 2)
 }
+
+@(test)
+test_ui_rows_keep_sticky_processes_at_per_group_limit :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	state := test_display()
+	defer {
+		ui_display_destroy(state)
+		free(state)
+	}
+	order: Panel_Order
+	defer ui_order_destroy(&order)
+
+	// Six eligible processes in one group: first build picks the top 4 (100..103).
+	first := []Process_Sample{
+		{pid = 100, name = "browser", cpu_fraction = 0.50, memory_bytes = 600 << 20},
+		{pid = 101, name = "browser", cpu_fraction = 0.40, memory_bytes = 600 << 20},
+		{pid = 102, name = "browser", cpu_fraction = 0.30, memory_bytes = 600 << 20},
+		{pid = 103, name = "browser", cpu_fraction = 0.20, memory_bytes = 600 << 20},
+		{pid = 104, name = "browser", cpu_fraction = 0.10, memory_bytes = 600 << 20},
+		{pid = 105, name = "browser", cpu_fraction = 0.05, memory_bytes = 600 << 20},
+	}
+	options := test_options(50, len(first), state)
+	rows := ui_build_rows(group_samples(first), first, nil, options, context.temp_allocator)
+	ui_order_adopt(&order, rows)
+	ordered := ui_order_rows(&order, rows, tick_at(0), 600*time.Second, context.temp_allocator)
+	testing.expect_value(t, ordered[2].pid, i32(100))
+	testing.expect_value(t, ordered[3].pid, i32(101))
+	testing.expect_value(t, ordered[4].pid, i32(102))
+	testing.expect_value(t, ordered[5].pid, i32(103))
+
+	// A 5th process (104) spikes above all four shown processes, and 103 jumps
+	// ahead of 100: the four living sticky rows must stay in their locked order.
+	second := []Process_Sample{
+		{pid = 100, name = "browser", cpu_fraction = 0.10, memory_bytes = 600 << 20},
+		{pid = 101, name = "browser", cpu_fraction = 0.20, memory_bytes = 600 << 20},
+		{pid = 102, name = "browser", cpu_fraction = 0.30, memory_bytes = 600 << 20},
+		{pid = 103, name = "browser", cpu_fraction = 0.40, memory_bytes = 600 << 20},
+		{pid = 104, name = "browser", cpu_fraction = 0.90, memory_bytes = 600 << 20},
+		{pid = 105, name = "browser", cpu_fraction = 0.05, memory_bytes = 600 << 20},
+	}
+	rows = ui_build_rows(group_samples(second), second, nil, options, context.temp_allocator)
+	ordered = ui_order_rows(&order, rows, tick_at(5), 600*time.Second, context.temp_allocator)
+	testing.expect_value(t, ordered[2].pid, i32(100))
+	testing.expect_value(t, ordered[3].pid, i32(101))
+	testing.expect_value(t, ordered[4].pid, i32(102))
+	testing.expect_value(t, ordered[5].pid, i32(103))
+	// Ranks still update even though rows stay put.
+	testing.expect_value(t, ordered[5].rank, 1)
+	testing.expect_value(t, ordered[2].rank, 4)
+
+	// Once pid 102 exits, 104 fills the freed slot and is appended after the
+	// remaining locked rows.
+	third := []Process_Sample{
+		{pid = 100, name = "browser", cpu_fraction = 0.10, memory_bytes = 600 << 20},
+		{pid = 101, name = "browser", cpu_fraction = 0.20, memory_bytes = 600 << 20},
+		{pid = 103, name = "browser", cpu_fraction = 0.40, memory_bytes = 600 << 20},
+		{pid = 104, name = "browser", cpu_fraction = 0.90, memory_bytes = 600 << 20},
+		{pid = 105, name = "browser", cpu_fraction = 0.05, memory_bytes = 600 << 20},
+	}
+	rows = ui_build_rows(group_samples(third), third, nil, options, context.temp_allocator)
+	ordered = ui_order_rows(&order, rows, tick_at(10), 600*time.Second, context.temp_allocator)
+	testing.expect_value(t, ordered[2].pid, i32(100))
+	testing.expect_value(t, ordered[3].pid, i32(101))
+	testing.expect_value(t, ordered[4].pid, i32(103))
+	testing.expect_value(t, ordered[5].pid, i32(104))
+}
+
+@(test)
+test_ui_rows_keep_sticky_groups_at_group_limit :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	state := test_display()
+	defer {
+		ui_display_destroy(state)
+		free(state)
+	}
+	order: Panel_Order
+	defer ui_order_destroy(&order)
+
+	names := [UI_GROUP_LIMIT + 2]string{
+		"g01", "g02", "g03", "g04", "g05", "g06",
+		"g07", "g08", "g09", "g10", "g11", "g12",
+	}
+	first := make([]Process_Sample, len(names), context.temp_allocator)
+	for name, idx in names {
+		first[idx] = {
+			pid          = i32(200 + idx),
+			name         = name,
+			cpu_fraction = f64(len(names)-idx) * 0.05,
+			memory_bytes = 1200 << 20,
+		}
+	}
+	options := test_options(50, len(first), state)
+	rows := ui_build_rows(group_samples(first), first, nil, options, context.temp_allocator)
+	ui_order_adopt(&order, rows)
+	ordered := ui_order_rows(&order, rows, tick_at(0), 600*time.Second, context.temp_allocator)
+
+	initial_groups := make([dynamic]string, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	for row in ordered {
+		if row.kind == .Group {
+			append(&initial_groups, row.key)
+		}
+	}
+	testing.expect_value(t, len(initial_groups), UI_GROUP_LIMIT)
+	testing.expect_value(t, initial_groups[0], "g01")
+	testing.expect_value(t, initial_groups[UI_GROUP_LIMIT-1], "g10")
+
+	// g11 spikes above every shown group: the 10 already-shown active groups
+	// stay put instead of swapping g10 out for g11.
+	second := make([]Process_Sample, len(names), context.temp_allocator)
+	copy(second, first)
+	second[UI_GROUP_LIMIT].cpu_fraction = 2.0
+	rows = ui_build_rows(group_samples(second), second, nil, options, context.temp_allocator)
+	ordered = ui_order_rows(&order, rows, tick_at(5), 600*time.Second, context.temp_allocator)
+
+	next_groups := make([dynamic]string, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	for row in ordered {
+		if row.kind == .Group {
+			append(&next_groups, row.key)
+		}
+	}
+	testing.expect_value(t, len(next_groups), UI_GROUP_LIMIT)
+	for idx in 0 ..< UI_GROUP_LIMIT {
+		testing.expect_value(t, next_groups[idx], initial_groups[idx])
+	}
+}

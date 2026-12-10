@@ -291,16 +291,6 @@ ui_display_remember :: proc(display: ^Ui_Display_Group, selected: []Process_Samp
 	display.rows = max(display.rows, len(selected))
 }
 
-// ui_selected_contains is whether a pid already has a row in this build.
-ui_selected_contains :: proc(selected: []Process_Sample, pid: i32) -> bool {
-	for member in selected {
-		if member.pid == pid {
-			return true
-		}
-	}
-	return false
-}
-
 ui_display_contains :: proc(pids: []i32, pid: i32) -> bool {
 	for candidate in pids {
 		if candidate == pid {
@@ -404,7 +394,15 @@ ui_build_rows :: proc(
 		delete(proc_mem_metrics)
 	}
 
-	for entry in ranked {
+	// Keep already-shown active groups before admitting new ones up to
+	// UI_GROUP_LIMIT, so groups at the cap do not swap in and out as their
+	// ranks cross each other.
+	group_chosen := make([]bool, len(ranked), context.temp_allocator)
+	chosen_groups := 0
+	for entry, idx in ranked {
+		if chosen_groups >= UI_GROUP_LIMIT {
+			break
+		}
 		group := entry.group
 		// The CPU floor is judged on the windowed average, not the instant
 		// sample: a group hovering at the floor would otherwise flicker in and
@@ -414,9 +412,33 @@ ui_build_rows :: proc(
 		if !cpu_active && !memory_active {
 			continue
 		}
-		if group_count >= UI_GROUP_LIMIT {
+		if options.display != nil && group.name in options.display.groups {
+			group_chosen[idx] = true
+			chosen_groups += 1
+		}
+	}
+	for entry, idx in ranked {
+		if chosen_groups >= UI_GROUP_LIMIT {
 			break
 		}
+		if group_chosen[idx] {
+			continue
+		}
+		group := entry.group
+		cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
+		memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
+		if !cpu_active && !memory_active {
+			continue
+		}
+		group_chosen[idx] = true
+		chosen_groups += 1
+	}
+
+	for entry, idx in ranked {
+		if !group_chosen[idx] {
+			continue
+		}
+		group := entry.group
 		group_count += 1
 
 		group_suffix := fmt.tprintf(" ×%d", group.count)
@@ -508,28 +530,46 @@ ui_build_rows :: proc(
 
 		// Sticky rows: a process that has had a row keeps it while it lives, and
 		// the group keeps the number of rows it has grown to, so processes
-		// crossing the floors add rows but do not take them away.
+		// crossing the floors or ranking above existing rows do not evict them.
 		display := ui_display_group(options.display, group.name)
 		display.seen = options.now
-		selected := make([dynamic]Process_Sample, 0, len(ranked_members), context.temp_allocator)
-		defer delete(selected)
-		for member in ranked_members {
-			if len(selected) >= UI_PROCESS_LIMIT_PER_GROUP {
+		member_chosen := make([]bool, len(ranked_members), context.temp_allocator)
+		chosen_count := 0
+		for member, idx in ranked_members {
+			if chosen_count >= UI_PROCESS_LIMIT_PER_GROUP {
 				break
 			}
-			if ui_process_eligible(member.sample, options.config) || ui_display_contains(display.pids[:], member.sample.pid) {
-				append(&selected, member.sample)
+			if ui_display_contains(display.pids[:], member.sample.pid) {
+				member_chosen[idx] = true
+				chosen_count += 1
+			}
+		}
+		for member, idx in ranked_members {
+			if chosen_count >= UI_PROCESS_LIMIT_PER_GROUP {
+				break
+			}
+			if !member_chosen[idx] && ui_process_eligible(member.sample, options.config) {
+				member_chosen[idx] = true
+				chosen_count += 1
 			}
 		}
 		// A row freed by an exit is filled from the ranked members, so the
 		// group's row count stays where it was.
-		target := min(UI_PROCESS_LIMIT_PER_GROUP, max(display.rows, len(selected)))
+		target := min(UI_PROCESS_LIMIT_PER_GROUP, max(display.rows, chosen_count))
 		target = min(target, len(ranked_members))
-		for member in ranked_members {
-			if len(selected) >= target {
+		for _, idx in ranked_members {
+			if chosen_count >= target {
 				break
 			}
-			if !ui_selected_contains(selected[:], member.sample.pid) {
+			if !member_chosen[idx] {
+				member_chosen[idx] = true
+				chosen_count += 1
+			}
+		}
+		selected := make([dynamic]Process_Sample, 0, chosen_count, context.temp_allocator)
+		defer delete(selected)
+		for member, idx in ranked_members {
+			if member_chosen[idx] {
 				append(&selected, member.sample)
 			}
 		}
