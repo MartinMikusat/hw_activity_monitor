@@ -67,6 +67,12 @@ Panel_Metrics :: struct {
 	window_cpu_w:     f32,
 	spark_w:          f32,
 	window_memory_w:  f32,
+	rollup_cpu_time_w: f32,
+	rollup_cpu_avg_w:  f32,
+	rollup_cpu_peak_w: f32,
+	rollup_mem_avg_w:  f32,
+	rollup_mem_peak_w: f32,
+	range_seg_w:       f32,
 	chart_axis_h:     f32,
 	chart_gap:        f32,
 	chart_label_w:    f32,
@@ -129,8 +135,14 @@ panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
 		memory_w         = math.round(54 * u),
 		window_cpu_w     = math.round(40 * u),
 		spark_w          = math.round(52 * u),
-		window_memory_w  = math.round(62 * u),
-		chart_axis_h     = math.round(15 * u),
+		window_memory_w   = math.round(62 * u),
+		rollup_cpu_time_w = math.round(58 * u),
+		rollup_cpu_avg_w  = math.round(50 * u),
+		rollup_cpu_peak_w = math.round(54 * u),
+		rollup_mem_avg_w  = math.round(60 * u),
+		rollup_mem_peak_w = math.round(64 * u),
+		range_seg_w       = math.round(92 * u),
+		chart_axis_h      = math.round(15 * u),
 		chart_gap        = math.round(8 * u),
 		chart_label_w    = math.round(156 * u),
 		block_pad        = math.round(6 * u),
@@ -171,6 +183,9 @@ Panel_Control_Id :: enum u64 {
 	Dock,
 	Maximize,
 	Restore,
+	Range_Group,
+	Range_Live,
+	Range_8h,
 	Settings,
 	List_Viewport,
 	List_Scroll_H,
@@ -204,7 +219,14 @@ Panel_Mode :: enum {
 	Maximized,
 }
 
+Panel_Range :: enum {
+	Live,
+	Hours_8,
+}
+
 panel_mode: Panel_Mode = .Popover
+panel_range: Panel_Range = .Live
+panel_range_motion: hw_interface.Segment_Motion
 
 Panel_Layout :: enum {
 	Popover,
@@ -245,6 +267,17 @@ Panel_Columns :: struct {
 	window_cpu:    hw_interface.Rect,
 	spark:         hw_interface.Rect,
 	window_memory: hw_interface.Rect,
+}
+
+// Pure column geometry for one 8-hour rollup row/labels strip.
+Panel_Rollup_Columns :: struct {
+	rank:     hw_interface.Rect,
+	name:     hw_interface.Rect,
+	cpu_time: hw_interface.Rect,
+	cpu_avg:  hw_interface.Rect,
+	cpu_peak: hw_interface.Rect,
+	mem_avg:  hw_interface.Rect,
+	mem_peak: hw_interface.Rect,
 }
 
 // Pure maximized block geometry for one group card.
@@ -296,6 +329,20 @@ panel_rows :: proc() -> []Ui_Row {
 		return nil
 	}
 	return ui_state.snapshot.rows
+}
+
+panel_rollup_rows :: proc() -> []Ui_Rollup_Row {
+	if ui_state.snapshot == nil {
+		return nil
+	}
+	return ui_state.snapshot.rollup_rows
+}
+
+panel_rollup_header :: proc() -> string {
+	if ui_state.snapshot == nil {
+		return ""
+	}
+	return ui_state.snapshot.rollup_header
 }
 
 panel_stats :: proc() -> Stat_Selection {
@@ -379,6 +426,36 @@ panel_compute_columns :: proc(bounds: hw_interface.Rect, stats: Stat_Selection, 
 		cols.cpu = {right, bounds.y, m.cpu_w, bounds.h}
 		right -= m.row_gap
 	}
+
+	cols.rank = {bounds.x, bounds.y, m.rank_w, bounds.h}
+	name_x := cols.rank.x + cols.rank.w + m.row_gap
+	cols.name = {name_x, bounds.y, max(24, right - name_x), bounds.h}
+	return cols
+}
+
+panel_compute_rollup_columns :: proc(bounds: hw_interface.Rect, m: Panel_Metrics) -> Panel_Rollup_Columns {
+	cols: Panel_Rollup_Columns
+	right := bounds.x + bounds.w
+
+	right -= m.rollup_mem_peak_w
+	cols.mem_peak = {right, bounds.y, m.rollup_mem_peak_w, bounds.h}
+	right -= m.row_gap
+
+	right -= m.rollup_mem_avg_w
+	cols.mem_avg = {right, bounds.y, m.rollup_mem_avg_w, bounds.h}
+	right -= m.row_gap
+
+	right -= m.rollup_cpu_peak_w
+	cols.cpu_peak = {right, bounds.y, m.rollup_cpu_peak_w, bounds.h}
+	right -= m.row_gap
+
+	right -= m.rollup_cpu_avg_w
+	cols.cpu_avg = {right, bounds.y, m.rollup_cpu_avg_w, bounds.h}
+	right -= m.row_gap
+
+	right -= m.rollup_cpu_time_w
+	cols.cpu_time = {right, bounds.y, m.rollup_cpu_time_w, bounds.h}
+	right -= m.row_gap
 
 	cols.rank = {bounds.x, bounds.y, m.rank_w, bounds.h}
 	name_x := cols.rank.x + cols.rank.w + m.row_gap
@@ -714,6 +791,15 @@ panel_handle_neo_event :: proc(event: hw_interface.Event, window_blurred := fals
 	panel_mark_dirty()
 }
 
+panel_set_range :: proc(range: Panel_Range) {
+	if panel_range == range {
+		return
+	}
+	panel_range = range
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_mark_dirty()
+}
+
 panel_activate_control :: proc(id: hw_interface.Id) {
 	if settings_activate(id) {
 		return
@@ -730,6 +816,10 @@ panel_activate_control :: proc(id: hw_interface.Id) {
 		panel_begin_mode_switch(.Maximized)
 	case .Restore:
 		panel_begin_mode_switch(.Popover)
+	case .Range_Live:
+		panel_set_range(.Live)
+	case .Range_8h:
+		panel_set_range(.Hours_8)
 	case .Settings:
 		settings_open()
 	}
@@ -757,7 +847,18 @@ panel_draw :: proc() {
 
 	rows := panel_rows()
 	now := panel_now_s()
-	panel_compose_scene(&panel.scene, {panel.width, panel.height}, rows, panel_mode, panel_is_dark(), now, panel_font_size())
+	panel_compose_scene(
+		&panel.scene,
+		{panel.width, panel.height},
+		rows,
+		panel_mode,
+		panel_is_dark(),
+		now,
+		panel_font_size(),
+		panel_rollup_rows(),
+		panel_rollup_header(),
+		panel_range,
+	)
 
 	command_buffer := panel.queue->commandBuffer()
 	if command_buffer == nil {
@@ -800,6 +901,9 @@ panel_compose_scene :: proc(
 	dark: bool,
 	now_s: f64,
 	font_size: f32 = f32(FONT_SIZE_DEFAULT),
+	rollup_rows: []Ui_Rollup_Row = nil,
+	rollup_header: string = "",
+	range: Panel_Range = .Live,
 ) {
 	m := panel_metrics_for(font_size)
 	scene.theme = panel_theme_for(dark, m.font_size)
@@ -813,7 +917,7 @@ panel_compose_scene :: proc(
 	if settings.open && mode == .Popover {
 		panel_draw_settings_view(scene, card, m)
 	} else {
-		panel_draw_monitor_view(scene, card, rows, mode, now_s, m)
+		panel_draw_monitor_view(scene, card, rows, mode, now_s, m, rollup_rows, rollup_header, range)
 	}
 
 	_ = hw_interface.end_frame(scene)
@@ -863,7 +967,7 @@ panel_rule_color :: proc(t: hw_interface.Theme, subtle := false) -> hw_interface
 	return hw_interface.with_opacity(base, 0.55) if subtle else base
 }
 
-panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics) {
+panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics, range: Panel_Range = .Live) {
 	t := scene.theme
 	border := hw_interface.theme_border(t)
 	bar := hw_interface.Rect{card.x + border, card.y + border, max(1, card.w - border * 2), max(1, m.header_height - border - 1)}
@@ -905,13 +1009,33 @@ panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rec
 
 		sort_w := math.round(44 * m.unit)
 		right -= sort_w
-		panel_button(scene, hw_interface.Id(Panel_Control_Id.Sort), {right, btn_y, sort_w, btn_h}, "Sort", t.paper, btn_font)
+		sort_disabled := mode == .Maximized && range == .Hours_8
+		panel_button(scene, hw_interface.Id(Panel_Control_Id.Sort), {right, btn_y, sort_w, btn_h}, "Sort", t.paper, btn_font, disabled = sort_disabled)
 		right -= gap
 
 		copy_w := math.round(46 * m.unit)
 		right -= copy_w
 		panel_button(scene, hw_interface.Id(Panel_Control_Id.Copy), {right, btn_y, copy_w, btn_h}, "Copy", t.paper, btn_font)
 		right -= gap
+
+		if mode == .Maximized {
+			right -= m.range_seg_w
+			range_options := [2]hw_interface.Segment{
+				{id = hw_interface.Id(Panel_Control_Id.Range_Live), title = "Live"},
+				{id = hw_interface.Id(Panel_Control_Id.Range_8h), title = "8h"},
+			}
+			selected_range := hw_interface.Id(Panel_Control_Id.Range_8h) if range == .Hours_8 else hw_interface.Id(Panel_Control_Id.Range_Live)
+			hw_interface.segmented(
+				scene,
+				hw_interface.Id(Panel_Control_Id.Range_Group),
+				{right, btn_y, m.range_seg_w, btn_h},
+				range_options[:],
+				selected_range,
+				motion = &panel_range_motion,
+				config = {title = "Range"},
+			)
+			right -= gap
+		}
 	}
 
 	title_rect := hw_interface.Rect{bar.x + m.pad_x, bar.y, max(40, right - (bar.x + m.pad_x)), bar.h}
@@ -940,10 +1064,18 @@ panel_draw_monitor_view :: proc(
 	mode: Panel_Mode,
 	now_s: f64,
 	m: Panel_Metrics,
+	rollup_rows: []Ui_Rollup_Row = nil,
+	rollup_header: string = "",
+	range: Panel_Range = .Live,
 ) {
 	t := scene.theme
 	stats := panel_stats()
-	panel_draw_header_bar(scene, card, panel_header_title(rows), mode, show_controls = true, m = m)
+	show_rollup := mode == .Maximized && range == .Hours_8
+	title := panel_header_title(rows)
+	if show_rollup {
+		title = rollup_header if rollup_header != "" else "8h Overview · no history yet"
+	}
+	panel_draw_header_bar(scene, card, title, mode, show_controls = true, m = m, range = range)
 
 	labels_y := card.y + m.header_height + 4
 	list_bounds := hw_interface.Rect{
@@ -953,14 +1085,20 @@ panel_draw_monitor_view :: proc(
 		max(44, card.y + card.h - (labels_y + m.labels_height + 4) - m.pad_y),
 	}
 
-	content_height := panel_measure_list_height(rows, mode, m)
+	content_height := panel_measure_rollup_height(rollup_rows, m) if show_rollup else panel_measure_list_height(rows, mode, m)
 	// Width 0 disables horizontal scrolling so a vertical scrollbar never triggers a horizontal one.
 	hw_interface.scroll_area_layout(scene, &panel.scroll, list_bounds, {0, content_height}, scrollbars = .Auto)
 
 	labels_strip := hw_interface.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, m.labels_height}
 	hw_interface.rounded_rect(scene, labels_strip, t.track)
 	hw_interface.swiss_rule_hairline(scene, labels_strip.x, labels_strip.y + labels_strip.h - 1, labels_strip.w, panel_rule_color(t))
-	if mode == .Maximized {
+	if show_rollup {
+		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS, m)
+		row_labels_rect := hw_interface.Rect{sample_block.rows_col.x + 6, labels_strip.y, max(1, sample_block.rows_col.w - 12), labels_strip.h}
+		panel_draw_rollup_labels(scene, row_labels_rect, m)
+		trend_lbl := hw_interface.swiss_upper_string(scene, "8h CPU / Memory timeline")
+		hw_interface.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, trend_lbl, m.font_label, t.muted, .Bold, .Center, tracking = 0.09)
+	} else if mode == .Maximized {
 		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS, m)
 		row_labels_rect := hw_interface.Rect{sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h}
 		panel_draw_stat_labels(scene, row_labels_rect, stats, show_spark = false, m = m)
@@ -979,12 +1117,141 @@ panel_draw_monitor_view :: proc(
 	}
 	hw_interface.scroll_area_surface(scene, &panel.scroll, LIST_SCROLL_IDS, "Process list", now_s = now_s, appearance = scroll_appearance)
 	hw_interface.begin_clip(scene, panel.scroll.viewport)
-	if mode == .Maximized {
+	if show_rollup {
+		panel_draw_rollup_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rollup_rows, m)
+	} else if mode == .Maximized {
 		panel_draw_maximized_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
 	} else {
 		panel_draw_popover_rows(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
 	}
 	hw_interface.end_clip(scene)
+}
+
+panel_measure_rollup_height :: proc(rows: []Ui_Rollup_Row, m: Panel_Metrics) -> f32 {
+	if len(rows) == 0 {
+		return m.row_height * 2
+	}
+	card_h := f32(panel_block_rows(2)) * m.row_height + m.block_pad * 2
+	return f32(len(rows)) * card_h + f32(len(rows) - 1) * m.block_gap
+}
+
+panel_draw_rollup_labels :: proc(scene: ^hw_interface.Scene, bounds: hw_interface.Rect, m: Panel_Metrics) {
+	t := scene.theme
+	cols := panel_compute_rollup_columns(bounds, m)
+	hw_interface.label(scene, cols.rank, "#", m.font_label, t.muted, .Bold, .Right, tracking = 0.09)
+	hw_interface.label(scene, cols.name, hw_interface.swiss_upper_string(scene, "Process"), m.font_label, t.muted, .Bold, .Left, tracking = 0.09)
+	hw_interface.label(scene, cols.cpu_time, hw_interface.swiss_upper_string(scene, "CPU time"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
+	hw_interface.label(scene, cols.cpu_avg, hw_interface.swiss_upper_string(scene, "Avg CPU"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
+	hw_interface.label(scene, cols.cpu_peak, hw_interface.swiss_upper_string(scene, "Peak CPU"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
+	hw_interface.label(scene, cols.mem_avg, hw_interface.swiss_upper_string(scene, "Avg mem"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
+	hw_interface.label(scene, cols.mem_peak, hw_interface.swiss_upper_string(scene, "Peak mem"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
+}
+
+panel_draw_rollup_blocks :: proc(
+	scene: ^hw_interface.Scene,
+	viewport: hw_interface.Rect,
+	scroll_y: f32,
+	rows: []Ui_Rollup_Row,
+	m: Panel_Metrics,
+) {
+	t := scene.theme
+	if len(rows) == 0 {
+		hw_interface.label(
+			scene,
+			{viewport.x, viewport.y + m.row_height * 0.5, viewport.w, m.row_height},
+			"Collecting 1-minute rollups — 8-hour history will appear after the first sample.",
+			m.font_size,
+			t.muted,
+			.Regular,
+			.Center,
+		)
+		return
+	}
+
+	y := viewport.y - scroll_y
+	for row in rows {
+		block := panel_compute_block_layout(viewport.x, y, viewport.w, 2, m)
+		y += block.card.h + m.block_gap
+
+		if block.card.y + block.card.h < viewport.y || block.card.y > viewport.y + viewport.h {
+			continue
+		}
+
+		hw_interface.panel(scene, block.card, t.paper, raised = false)
+		switch row.rank {
+		case 1:
+			hw_interface.rounded_rect(scene, {block.card.x, block.card.y, 3, block.card.h}, t.accent)
+		case 2, 3, 4:
+			hw_interface.rounded_rect(scene, {block.card.x, block.card.y, 3, block.card.h}, t.orange)
+		}
+
+		// Row 0: rank, process group name, and 8-hour stat columns.
+		row0 := hw_interface.Rect{block.rows_col.x, block.rows_col.y, block.rows_col.w, m.row_height}
+		if row.rank == 1 {
+			hw_interface.rounded_rect(scene, row0, t.track)
+		}
+		hw_interface.swiss_rule_hairline(scene, row0.x, row0.y + row0.h - 1, row0.w, panel_rule_color(t))
+		inner0 := hw_interface.Rect{row0.x + 6, row0.y, max(1, row0.w - 12), row0.h}
+		cols := panel_compute_rollup_columns(inner0, m)
+
+		rank_color := t.muted
+		switch row.rank {
+		case 1:
+			rank_color = t.accent
+		case 2, 3, 4:
+			rank_color = t.orange
+		}
+		if row.rank > 0 {
+			hw_interface.label(scene, cols.rank, fmt.tprintf("%d", row.rank), m.font_size, rank_color, .Bold, .Right)
+		}
+		name_color := t.ink if row.active else t.muted
+		hw_interface.label(scene, cols.name, row.name, m.font_size, name_color, .Bold, .Left)
+		if row.cpu_time_text != "" {
+			panel_draw_stat_cell(scene, cols.cpu_time, row.cpu_time_text, row.cpu_time_rank, m)
+		}
+		if row.cpu_avg_text != "" {
+			panel_draw_stat_cell(scene, cols.cpu_avg, row.cpu_avg_text, row.cpu_avg_rank, m)
+		}
+		if row.cpu_peak_text != "" {
+			panel_draw_stat_cell(scene, cols.cpu_peak, row.cpu_peak_text, row.cpu_peak_rank, m)
+		}
+		if row.mem_avg_text != "" {
+			panel_draw_stat_cell(scene, cols.mem_avg, row.mem_avg_text, row.mem_avg_rank, m)
+		}
+		if row.mem_peak_text != "" {
+			panel_draw_stat_cell(scene, cols.mem_peak, row.mem_peak_text, row.mem_peak_rank, m)
+		}
+
+		// Row 1: active/exited status and recorded duration.
+		row1_y := block.rows_col.y + m.row_height
+		status_rect := hw_interface.Rect{cols.name.x, row1_y, max(24, inner0.x + inner0.w - cols.name.x), m.row_height}
+		status_color := t.ink if row.active else t.muted
+		hw_interface.label(scene, status_rect, row.status_text, m.font_label, status_color, .Mono, .Left)
+
+		// Vertical Swiss hairline rules separating rows, labels, and chart columns.
+		sep1_x := block.rows_col.x + block.rows_col.w + m.chart_gap * 0.5
+		sep2_x := block.labels_col.x + block.labels_col.w + m.chart_gap * 0.5
+		hw_interface.swiss_rule_vertical(scene, sep1_x, block.rows_col.y, block.rows_col.h, color = panel_rule_color(t))
+		hw_interface.swiss_rule_vertical(scene, sep2_x, block.labels_col.y, block.labels_col.h, color = panel_rule_color(t))
+
+		cpu_lbl := fmt.tprintf("CPU avg %s", row.cpu_avg_text) if row.cpu_avg_text != "" else "CPU -"
+		cpu_pk := fmt.tprintf("peak %s", row.cpu_peak_text) if row.cpu_peak_text != "" else ""
+		mem_lbl := fmt.tprintf("MEM avg %s", row.mem_avg_text) if row.mem_avg_text != "" else "MEM -"
+		mem_pk := fmt.tprintf("peak %s", row.mem_peak_text) if row.mem_peak_text != "" else ""
+		panel_draw_chart_label(scene, block.label_cpu, cpu_lbl, cpu_pk, t.ink, m)
+		panel_draw_chart_label(scene, block.label_mem, mem_lbl, mem_pk, t.accent, m)
+
+		hw_interface.rounded_rect(scene, block.chart_body, t.track, 0, panel_rule_color(t), 1)
+		half_h := block.chart_body.h / 2
+		cpu_band := hw_interface.Rect{block.chart_body.x + 4, block.chart_body.y + 3, max(1, block.chart_body.w - 8), max(2, half_h - 4)}
+		mem_band := hw_interface.Rect{block.chart_body.x + 4, block.chart_body.y + half_h + 2, max(1, block.chart_body.w - 8), max(2, half_h - 5)}
+		panel_draw_series(scene, cpu_band, row.spark, t.ink, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
+		panel_draw_series(scene, mem_band, row.spark_memory, t.accent, PANEL_CHART_MAX_POINTS, show_baseline = true, show_peak_dot = true)
+
+		hw_interface.label(scene, block.chart_axis, "-8h", m.font_label, t.muted, .Mono, .Left)
+		hw_interface.label(scene, block.chart_axis, "-4h", m.font_label, t.muted, .Mono, .Center)
+		hw_interface.label(scene, block.chart_axis, "now", m.font_label, t.muted, .Mono, .Right)
+	}
 }
 
 panel_measure_list_height :: proc(rows: []Ui_Row, mode: Panel_Mode, m: Panel_Metrics) -> f32 {

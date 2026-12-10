@@ -229,3 +229,102 @@ panel_stat_rank_color_highlights_top_four :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+panel_rollup_columns_align_left_to_right :: proc(t: ^testing.T) {
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	cols := panel_compute_rollup_columns({0, 0, 700, m.row_height}, m)
+	testing.expect(t, cols.name.x > cols.rank.x, "Process must follow #")
+	testing.expect(t, cols.cpu_time.x > cols.name.x, "CPU time must follow Process")
+	testing.expect(t, cols.cpu_avg.x > cols.cpu_time.x, "Avg CPU must follow CPU time")
+	testing.expect(t, cols.cpu_peak.x > cols.cpu_avg.x, "Peak CPU must follow Avg CPU")
+	testing.expect(t, cols.mem_avg.x > cols.cpu_peak.x, "Avg mem must follow Peak CPU")
+	testing.expect(t, cols.mem_peak.x > cols.mem_avg.x, "Peak mem must follow Avg mem")
+}
+
+@(test)
+panel_rollup_maximized_scene_composes_with_range_toggle :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	rows := panel_test_rows()
+	spark := [ROLLUP_CHART_POINTS]f32{}
+	spark[8] = 120
+	spark[9] = 148
+	spark_mem := [ROLLUP_CHART_POINTS]f32{}
+	spark_mem[8] = 3.2e9
+	spark_mem[9] = 4.8e9
+
+	rollup_rows := [2]Ui_Rollup_Row{
+		{
+			rank          = 1,
+			name          = "Google Chrome",
+			active        = true,
+			active_count  = 6,
+			status_text   = "Active · 6 proc · 6h 20m",
+			cpu_time_text = "1h 42m",
+			cpu_avg_text  = "28%",
+			cpu_peak_text = "148%",
+			mem_avg_text  = "3.4 GB",
+			mem_peak_text = "4.8 GB",
+			cpu_time_rank = 1,
+			cpu_avg_rank  = 2,
+			cpu_peak_rank = 1,
+			mem_avg_rank  = 1,
+			mem_peak_rank = 1,
+			spark         = spark[:],
+			spark_memory  = spark_mem[:],
+		},
+		{
+			rank          = 2,
+			name          = "odin",
+			active        = false,
+			status_text   = "Exited · 2h ago · ran 18m",
+			cpu_time_text = "36m",
+			cpu_avg_text  = "180%",
+			cpu_peak_text = "310%",
+			mem_avg_text  = "1.8 GB",
+			mem_peak_text = "2.6 GB",
+			cpu_time_rank = 2,
+			cpu_avg_rank  = 1,
+			cpu_peak_rank = 2,
+			mem_avg_rank  = 2,
+			mem_peak_rank = 2,
+			spark         = spark[:],
+			spark_memory  = spark_mem[:],
+		},
+	}
+
+	scene := new(hw_interface.Scene)
+	defer {
+		hw_interface.scene_destroy(scene)
+		free(scene)
+	}
+
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_compose_scene(
+		scene,
+		{1200, 680},
+		rows,
+		.Maximized,
+		dark = false,
+		now_s = 1.0,
+		font_size = m.font_size,
+		rollup_rows = rollup_rows[:],
+		rollup_header = "8h Overview · 2 groups (1 active, 1 exited) · 6h 20m recorded",
+		range = .Hours_8,
+	)
+	testing.expect(t, !scene.overflow, "8h maximized scene overflowed")
+
+	has_live := false
+	has_8h := false
+	for item in hw_interface.controls(scene) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Range_Live) {
+			has_live = true
+		}
+		if item.id == hw_interface.Id(Panel_Control_Id.Range_8h) {
+			has_8h = true
+		}
+	}
+	testing.expect(t, has_live, "Live segment must be registered in maximized mode")
+	testing.expect(t, has_8h, "8h segment must be registered in maximized mode")
+}

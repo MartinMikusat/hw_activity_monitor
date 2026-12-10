@@ -124,6 +124,7 @@ panel_check_updates_callback :: proc "c" (self: Id, cmd: Sel, sender: Id) {
 // plain exit would be restarted: unload the LaunchAgent first, then exit. A
 // bare development binary has no agent to unload and just exits.
 monitor_quit :: proc() {
+	monitor_flush_rollup()
 	log_event(monitor.log, "quit", "\"source\":\"status_menu\"")
 	command := fmt.tprintf("launchctl bootout gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
 	process, start_err := os.process_start({command = {"/bin/sh", "-c", command}})

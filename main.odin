@@ -17,16 +17,21 @@ import "core:thread"
 import "core:time"
 
 Monitor_State :: struct {
-	config:      Config,
-	policy:      Policy,
-	log:         Log,
-	sampler:     Sampler,
-	tracker:     Tracker,
-	history:     History,
-	display:     Ui_Display_State,
-	mutex:       sync.Mutex,
-	pending:     Config,
-	has_pending: bool,
+	config:        Config,
+	policy:        Policy,
+	log:           Log,
+	sampler:       Sampler,
+	tracker:       Tracker,
+	history:       History,
+	rollup:        Rollup,
+	rollup_path:   string,
+	rollup_mutex:  sync.Mutex,
+	last_tick_at:  time.Tick,
+	has_last_tick: bool,
+	display:       Ui_Display_State,
+	mutex:         sync.Mutex,
+	pending:       Config,
+	has_pending:   bool,
 }
 
 monitor: Monitor_State
@@ -156,6 +161,12 @@ run_app :: proc(config: Config) {
 	monitor.config = config
 	monitor.policy = policy_from_config(config)
 	monitor.history.window = time.Duration(config.window_seconds * f64(time.Second))
+	monitor.rollup_path = rollup_path()
+	start_unix := time.time_to_unix(time.now())
+	if monitor.rollup_path != "" {
+		_ = rollup_load(&monitor.rollup, monitor.rollup_path, start_unix)
+	}
+	monitor.rollup.last_saved_minute = (start_unix / ROLLUP_BUCKET_SECONDS) * ROLLUP_BUCKET_SECONDS
 	monitor.log = log_open()
 	backend := notify_init(monitor.log)
 	update_auto_enabled = config.auto_update
@@ -213,6 +224,16 @@ run_headless :: proc() {
 	}
 }
 
+// monitor_flush_rollup persists the current 8-hour rollup to disk. Safe to
+// call from the main thread during quit.
+monitor_flush_rollup :: proc() {
+	sync.lock(&monitor.rollup_mutex)
+	defer sync.unlock(&monitor.rollup_mutex)
+	if monitor.rollup_path != "" {
+		_ = rollup_save(&monitor.rollup, monitor.rollup_path)
+	}
+}
+
 // monitor_tick is one sampling pass: scan, evaluate alerts, log and notify,
 // then hand a snapshot to the menu bar UI. It returns the interval to wait
 // before the next pass. Called by the worker thread, or by the headless loop.
@@ -221,8 +242,33 @@ monitor_tick :: proc() -> f64 {
 	samples := sampler_scan(&monitor.sampler)
 	groups := group_samples(samples)
 	now := time.tick_now()
+	dt_seconds := monitor.config.interval_seconds
+	if monitor.has_last_tick {
+		dt_seconds = time.duration_seconds(time.tick_diff(monitor.last_tick_at, now))
+	}
+	monitor.last_tick_at = now
+	monitor.has_last_tick = true
+
 	history_append(&monitor.history, groups, now)
 	trends := history_trends(&monitor.history, groups)
+
+	now_unix := time.time_to_unix(time.now())
+	rollup_rows: []Ui_Rollup_Row
+	rollup_header: string
+	rollup_text: string
+	sync.lock(&monitor.rollup_mutex)
+	rollup_append(&monitor.rollup, groups, now_unix, dt_seconds)
+	current_minute := (now_unix / ROLLUP_BUCKET_SECONDS) * ROLLUP_BUCKET_SECONDS
+	if monitor.rollup_path != "" && current_minute != monitor.rollup.last_saved_minute {
+		if rollup_save(&monitor.rollup, monitor.rollup_path) {
+			monitor.rollup.last_saved_minute = current_minute
+		}
+	}
+	if ui_state.app != nil {
+		rollup_rows, rollup_header, rollup_text = rollup_build_rows(&monitor.rollup, groups, now_unix, monitor.config, context.allocator)
+	}
+	sync.unlock(&monitor.rollup_mutex)
+
 	alerts := tracker_evaluate(&monitor.tracker, groups, now, monitor.policy)
 	for alert in alerts {
 		body := alert_description(alert)
@@ -250,6 +296,9 @@ monitor_tick :: proc() -> f64 {
 			display       = &monitor.display,
 			now           = now,
 		},
+		rollup_rows,
+		rollup_header,
+		rollup_text,
 	)
 	free_all(context.temp_allocator)
 	return monitor.config.interval_seconds

@@ -85,6 +85,9 @@ Ui_Snapshot :: struct {
 	config:        Config,
 	rows:          []Ui_Row,
 	groups_text:   string, // for the Copy button
+	rollup_rows:   []Ui_Rollup_Row,
+	rollup_header: string,
+	rollup_text:   string,
 }
 
 Ui_State :: struct {
@@ -1128,7 +1131,7 @@ ui_copy_diagnostics :: proc() {
 	if snapshot == nil {
 		return
 	}
-	text := ui_diagnostics_text(snapshot)
+	text := snapshot.rollup_text if (panel_mode == .Maximized && panel_range == .Hours_8 && snapshot.rollup_text != "") else ui_diagnostics_text(snapshot)
 	pasteboard := msg_id0(objc_getClass("NSPasteboard"), sel_registerName("generalPasteboard"))
 	if pasteboard == nil {
 		return
@@ -1284,6 +1287,9 @@ ui_post_snapshot :: proc(
 	samples: []Process_Sample,
 	trends: []Group_Trend,
 	options: Ui_Build_Options,
+	rollup_rows: []Ui_Rollup_Row = nil,
+	rollup_header: string = "",
+	rollup_text: string = "",
 ) {
 	if ui_state.app == nil {
 		return // headless fallback: nothing to draw
@@ -1297,6 +1303,9 @@ ui_post_snapshot :: proc(
 		config        = options.config,
 		rows          = rows,
 		groups_text   = ui_groups_text(groups, samples, trends, options.config, context.allocator),
+		rollup_rows   = rollup_rows,
+		rollup_header = rollup_header,
+		rollup_text   = rollup_text,
 	}
 	dispatch_async_f(&_dispatch_main_q, snapshot, ui_apply_snapshot_c)
 }
@@ -1360,6 +1369,13 @@ ui_snapshot_destroy :: proc(snapshot: ^Ui_Snapshot) {
 	}
 	delete(snapshot.rows, snapshot.allocator)
 	delete(snapshot.groups_text, snapshot.allocator)
+	rollup_rows_destroy(snapshot.rollup_rows, snapshot.allocator)
+	if snapshot.rollup_header != "" {
+		delete(snapshot.rollup_header, snapshot.allocator)
+	}
+	if snapshot.rollup_text != "" {
+		delete(snapshot.rollup_text, snapshot.allocator)
+	}
 	free(snapshot, snapshot.allocator)
 }
 
