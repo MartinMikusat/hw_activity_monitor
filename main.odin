@@ -86,6 +86,13 @@ main :: proc() {
 	once := false
 	snapshot_dir := ""
 	config_path_override := ""
+	list_ids := false
+	capture_spec := ""
+	capture_out := ""
+	capture_view := "popover"
+	capture_theme := "light"
+	capture_pad: f32 = 16
+	capture_scale: f32 = 2
 	for argument in os.args[1:] {
 		switch {
 		case argument == "--once":
@@ -93,14 +100,46 @@ main :: proc() {
 		case argument == "--version":
 			fmt.printf("hw_activity_monitor %s\n", VERSION)
 			return
+		case argument == "--list-ids":
+			list_ids = true
 		case strings.has_prefix(argument, "--snapshot="):
 			snapshot_dir = argument[len("--snapshot="):]
+		case strings.has_prefix(argument, "--capture="):
+			capture_spec = argument[len("--capture="):]
+		case strings.has_prefix(argument, "--capture-out="):
+			capture_out = argument[len("--capture-out="):]
+		case strings.has_prefix(argument, "--view="):
+			capture_view = argument[len("--view="):]
+		case strings.has_prefix(argument, "--theme="):
+			capture_theme = argument[len("--theme="):]
+		case strings.has_prefix(argument, "--pad="):
+			if v, ok := parse_f32_arg(argument[len("--pad="):]); ok {
+				capture_pad = v
+			}
+		case strings.has_prefix(argument, "--scale="):
+			if v, ok := parse_f32_arg(argument[len("--scale="):]); ok {
+				capture_scale = v
+			}
 		case strings.has_prefix(argument, "--config="):
 			config_path_override = argument[len("--config="):]
 		case:
-			fmt.eprintln("usage: hw_activity_monitor [--once] [--version] [--snapshot=DIR] [--config=PATH]")
+			fmt.eprintln("usage: hw_activity_monitor [--once] [--version] [--snapshot=DIR] [--list-ids] [--capture=all|ID,...] [--capture-out=DIR] [--view=popover|maximized|maximized_8h|popover_8h|settings] [--theme=light|dark] [--pad=PT] [--scale=N] [--config=PATH]")
 			os.exit(2)
 		}
+	}
+
+	if list_ids {
+		if !run_dev_list_ids(capture_view, capture_theme == "dark") {
+			os.exit(1)
+		}
+		return
+	}
+
+	if capture_spec != "" {
+		if !run_dev_capture(capture_spec, capture_out, capture_view, capture_theme == "dark", capture_pad, capture_scale) {
+			os.exit(1)
+		}
+		return
 	}
 
 	if snapshot_dir != "" {

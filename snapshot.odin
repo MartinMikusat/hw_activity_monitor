@@ -7,6 +7,7 @@ import "core:c"
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import NS "core:sys/darwin/Foundation"
 import MTL "vendor:darwin/Metal"
@@ -379,4 +380,153 @@ snapshot_sample_rollup_rows :: proc() -> []Ui_Rollup_Row {
 		spark = SNAPSHOT_8H_CPU_4[:], spark_memory = SNAPSHOT_8H_MEM_4[:],
 	}
 	return rows
+}
+
+parse_f32_arg :: proc(text: string) -> (f32, bool) {
+	v, ok := strconv.parse_f64(text)
+	if !ok {
+		return 0, false
+	}
+	return f32(v), true
+}
+
+@(private="file")
+dev_compose_view :: proc(scene: ^hw_interface.Scene, view: string, dark: bool) -> (size: hw_interface.Point, ok: bool) {
+	hw_interface.dev_enable_tracking(scene, true)
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	rows := snapshot_sample_rows()
+	rollup_rows := snapshot_sample_rollup_rows()
+	rollup_header := "8h Overview · 4 groups (2 active, 2 exited) · 7h 45m recorded"
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_range_motion = {}
+	settings.open = false
+
+	switch view {
+	case "", "popover":
+		size = {m.panel_width, panel_popover_height_for_rows(rows, m)}
+		panel_compose_scene(scene, size, rows, .Popover, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT))
+	case "maximized":
+		size = {1200, 680}
+		panel_compose_scene(scene, size, rows, .Maximized, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT))
+	case "maximized_8h":
+		size = {1200, 680}
+		panel_compose_scene(scene, size, rows, .Maximized, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), rollup_rows = rollup_rows, rollup_header = rollup_header, range = .Hours_8)
+	case "popover_8h":
+		h := clamp(m.header_height + m.labels_height + m.pad_y * 2 + 12 + f32(len(rollup_rows) * 2) * m.row_stride, m.min_height, m.max_height)
+		size = {m.panel_width, h}
+		panel_compose_scene(scene, size, rows, .Popover, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), rollup_rows = rollup_rows, rollup_header = rollup_header, range = .Hours_8)
+	case "settings":
+		settings.open = true
+		settings.draft = config_defaults()
+		settings.draft.theme = .Dark if dark else .Light
+		settings.texts[.Window] = "10"
+		settings.texts[.Interval] = "5"
+		settings.theme_motion = {}
+		size = {m.panel_width, m.settings_height}
+		panel_compose_scene(scene, size, nil, .Popover, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT))
+		settings.open = false
+		settings.texts[.Window] = ""
+		settings.texts[.Interval] = ""
+	case:
+		fmt.eprintln("[dev-capture] unknown view:", view)
+		return {}, false
+	}
+	if scene.overflow {
+		fmt.eprintln("[dev-capture] scene overflowed for view:", view)
+		return {}, false
+	}
+	return size, true
+}
+
+@(private="file")
+dev_sanitize_filename :: proc(id: string, allocator := context.temp_allocator) -> string {
+	b := strings.builder_make(allocator)
+	for i in 0 ..< len(id) {
+		ch := id[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' {
+			strings.write_byte(&b, ch)
+		} else {
+			strings.write_byte(&b, '_')
+		}
+	}
+	if strings.builder_len(b) == 0 {
+		strings.write_string(&b, "full")
+	}
+	return strings.to_string(b)
+}
+
+run_dev_list_ids :: proc(view: string, dark: bool) -> bool {
+	scene := new(hw_interface.Scene)
+	defer {
+		hw_interface.scene_destroy(scene)
+		free(scene)
+	}
+	if _, ok := dev_compose_view(scene, view, dark); !ok {
+		return false
+	}
+	json_text := hw_interface.dev_list_components_json(scene)
+	defer delete(json_text)
+	fmt.println(json_text)
+	return true
+}
+
+run_dev_capture :: proc(spec, out_dir, view: string, dark: bool, pad_pt, scale: f32) -> bool {
+	target_dir := out_dir if out_dir != "" else "/tmp/hw_activity_monitor_capture"
+	if err := os.make_directory_all(target_dir); err != nil && err != .Exist {
+		fmt.eprintln("[dev-capture] could not create output dir:", target_dir, err)
+		return false
+	}
+	device := MTL.CreateSystemDefaultDevice()
+	if device == nil {
+		fmt.eprintln("[dev-capture] no Metal device available")
+		return false
+	}
+	queue := device->newCommandQueue()
+	if queue == nil {
+		fmt.eprintln("[dev-capture] could not create Metal command queue")
+		return false
+	}
+	renderer := new(hw_interface.Renderer)
+	defer free(renderer)
+	if !hw_interface.renderer_init(renderer, device, .BGRA8Unorm, UI_METALLIB) {
+		fmt.eprintln("[dev-capture] renderer_init failed")
+		return false
+	}
+	defer hw_interface.renderer_destroy(renderer)
+
+	scene := new(hw_interface.Scene)
+	defer {
+		hw_interface.scene_destroy(scene)
+		free(scene)
+	}
+	if _, ok := dev_compose_view(scene, view, dark); !ok {
+		return false
+	}
+
+	requests := make([dynamic]hw_interface.Dev_Capture_Request, context.temp_allocator)
+	if spec == "all" || spec == "full" {
+		out_path := fmt.tprintf("%s/%s_%s.png", target_dir, view if view != "" else "popover", "dark" if dark else "light")
+		append(&requests, hw_interface.Dev_Capture_Request{target_id = "", out_path = out_path, pad_pt = 0})
+	} else {
+		for raw_id in strings.split(spec, ",", context.temp_allocator) {
+			id := strings.trim_space(raw_id)
+			if id == "" {
+				continue
+			}
+			fname := dev_sanitize_filename(id)
+			out_path := fmt.tprintf("%s/%s.png", target_dir, fname)
+			append(&requests, hw_interface.Dev_Capture_Request{target_id = id, out_path = out_path, pad_pt = pad_pt})
+		}
+	}
+	if len(requests) == 0 {
+		fmt.eprintln("[dev-capture] no valid capture targets in:", spec)
+		return false
+	}
+	captured, ok := hw_interface.dev_capture_batch(device, queue, renderer, scene, requests[:], scale)
+	if !ok || captured == 0 {
+		fmt.eprintln("[dev-capture] capture failed (captured=", captured, "of", len(requests), ")")
+		return false
+	}
+	fmt.printf("[dev-capture] captured %d PNG(s) to %s\n", captured, target_dir)
+	return true
 }

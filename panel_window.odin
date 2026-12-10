@@ -24,6 +24,7 @@ PANEL_ANCHOR_GAP :: f64(6)
 PANEL_SCREEN_MARGIN :: f64(8)
 PANEL_SCROLL_SETTLE_SECONDS :: f64(0.35)
 NSEVENT_KEY_ESCAPE :: u16(53)
+NSEVENT_KEY_E :: u16(14)
 
 panel_ns :: proc(x, y, width, height: f64) -> NS.Rect {
 	return {{NS.Float(x), NS.Float(y)}, {NS.Float(width), NS.Float(height)}}
@@ -452,14 +453,22 @@ panel_mouse_down_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Even
 	panel_window.pointer = point
 	panel_window.pointer_valid = true
 	panel_window.pointer_down = true
-	if panel_docked && panel_mode == .Popover && panel_point_in_header_drag_area(point) {
+	if !panel.scene.dev.active && panel_docked && panel_mode == .Popover && panel_point_in_header_drag_area(point) {
 		panel_window.dragging_window = true
 		panel_window.drag_start_mouse = msg_point_0(objc_getClass("NSEvent"), sel_registerName("mouseLocation"))
 		frame := panel_window.window->frame()
 		panel_window.drag_start_origin = {f64(frame.origin.x), f64(frame.origin.y)}
 		return
 	}
-	panel_handle_neo_event({kind = .Pointer_Down, point = point, pointer_kind = .Mouse})
+	modifiers := event->modifierFlags()
+	panel_handle_neo_event({
+		kind               = .Pointer_Down,
+		point              = point,
+		pointer_kind       = .Mouse,
+		shifted            = .Shift in modifiers,
+		optioned           = .Option in modifiers,
+		command_or_control = (.Command in modifiers) || (.Control in modifiers),
+	})
 }
 
 panel_mouse_up_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Event) {
@@ -498,7 +507,15 @@ panel_mouse_dragged_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.E
 	panel_window.pointer = point
 	panel_window.pointer_valid = true
 	panel_window.pointer_down = true
-	panel_handle_neo_event({kind = .Move, point = point, pointer_kind = .Mouse})
+	modifiers := event->modifierFlags()
+	panel_handle_neo_event({
+		kind               = .Move,
+		point              = point,
+		pointer_kind       = .Mouse,
+		shifted            = .Shift in modifiers,
+		optioned           = .Option in modifiers,
+		command_or_control = (.Command in modifiers) || (.Control in modifiers),
+	})
 }
 
 panel_mouse_moved_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Event) {
@@ -539,7 +556,13 @@ panel_key_callback :: proc "c" (self: NS.id, cmd: NS.SEL, event: ^AK.Event) {
 	}
 	modifiers := event->modifierFlags()
 	key_code := event->keyCode()
-	if key_code == NSEVENT_KEY_ESCAPE {
+	if key_code == NSEVENT_KEY_E && (.Command in modifiers) && (.Shift in modifiers) {
+		hw_interface.dev_set_export_path(&panel.scene, ".dev-edits.json")
+		_ = hw_interface.dev_toggle(&panel.scene)
+		panel_mark_dirty()
+		return
+	}
+	if key_code == NSEVENT_KEY_ESCAPE && !panel.scene.dev.active {
 		if !panel_docked {
 			panel_window_hide()
 		}

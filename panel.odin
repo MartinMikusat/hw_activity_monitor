@@ -923,7 +923,9 @@ panel_compose_scene :: proc(
 	hw_interface.panel(scene, card, t.canvas, raised = false)
 
 	if settings.open && mode == .Popover {
+		s_scope := hw_interface.dev_begin(scene, "panel.settings", "Settings view")
 		panel_draw_settings_view(scene, card, m)
+		hw_interface.dev_end(scene, s_scope)
 	} else {
 		panel_draw_monitor_view(scene, card, rows, mode, now_s, m, rollup_rows, rollup_header, range)
 	}
@@ -976,6 +978,8 @@ panel_rule_color :: proc(t: hw_interface.Theme, subtle := false) -> hw_interface
 }
 
 panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics, range: Panel_Range = .Live) {
+	hdr_span := hw_interface.dev_begin(scene, "panel.header", "Header bar")
+	defer hw_interface.dev_end(scene, hdr_span)
 	t := scene.theme
 	border := hw_interface.theme_border(t)
 	bar := hw_interface.Rect{card.x + border, card.y + border, max(1, card.w - border * 2), max(1, m.header_height - border - 1)}
@@ -991,6 +995,8 @@ panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rec
 	btn_font := m.font_size
 
 	if show_controls {
+		ctrl_span := hw_interface.dev_begin(scene, "panel.header.controls", "Header controls")
+		defer hw_interface.dev_end(scene, ctrl_span)
 		if mode == .Popover {
 			settings_w := math.round(62 * m.unit)
 			right -= settings_w
@@ -1045,7 +1051,9 @@ panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rec
 	}
 
 	title_rect := hw_interface.Rect{bar.x + m.pad_x, bar.y, max(40, right - (bar.x + m.pad_x)), bar.h}
+	title_span := hw_interface.dev_begin(scene, "panel.header.title", "Header title")
 	hw_interface.label(scene, title_rect, title, m.font_header, t.ink, .Bold, .Left, fit = true)
+	hw_interface.dev_end(scene, title_span)
 }
 
 panel_draw_scrollbar_track :: proc(scene: ^hw_interface.Scene, bounds: hw_interface.Rect, state: hw_interface.Scrollbar_Draw_State, data: rawptr) {
@@ -1115,6 +1123,7 @@ panel_draw_monitor_view :: proc(
 	hw_interface.scroll_area_layout(scene, &panel.scroll, list_bounds, {0, content_height}, scrollbars = .Auto)
 
 	labels_strip := hw_interface.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, m.labels_height}
+	cols_span := hw_interface.dev_begin(scene, "panel.columns", "Column headers")
 	hw_interface.rounded_rect(scene, labels_strip, t.track)
 	hw_interface.swiss_rule_hairline(scene, labels_strip.x, labels_strip.y + labels_strip.h - 1, labels_strip.w, panel_rule_color(t))
 	if show_rollup && mode == .Maximized {
@@ -1136,6 +1145,7 @@ panel_draw_monitor_view :: proc(
 		inner_labels := hw_interface.Rect{labels_strip.x + 6, labels_strip.y, max(1, labels_strip.w - 12), labels_strip.h}
 		panel_draw_stat_labels(scene, inner_labels, stats, show_spark = true, m = m)
 	}
+	hw_interface.dev_end(scene, cols_span)
 
 	scroll_appearance := hw_interface.Scroll_Area_Appearance{
 		scrollbar = {
@@ -1144,6 +1154,7 @@ panel_draw_monitor_view :: proc(
 		},
 	}
 	hw_interface.scroll_area_surface(scene, &panel.scroll, LIST_SCROLL_IDS, "Process list", now_s = now_s, appearance = scroll_appearance)
+	list_span := hw_interface.dev_begin(scene, "panel.list", "Process list")
 	hw_interface.begin_clip(scene, panel.scroll.viewport)
 	if show_rollup && mode == .Maximized {
 		panel_draw_rollup_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rollup_rows, m)
@@ -1155,6 +1166,7 @@ panel_draw_monitor_view :: proc(
 		panel_draw_popover_rows(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
 	}
 	hw_interface.end_clip(scene)
+	hw_interface.dev_end(scene, list_span)
 }
 
 panel_measure_rollup_popover_height :: proc(rows: []Ui_Rollup_Row, m: Panel_Metrics) -> f32 {
