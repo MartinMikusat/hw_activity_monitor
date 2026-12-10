@@ -211,3 +211,20 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 	testing.expect(t, has_theme, "Settings Theme segmented control must be registered")
 	testing.expect(t, has_font, "Settings Font size control must be registered")
 }
+
+@(test)
+panel_stat_tone_colors_distinguish_non_normal_tones :: proc(t: ^testing.T) {
+	for dark in ([2]bool{false, true}) {
+		theme := panel_theme_for(dark)
+		normal_fg, _, normal_bg := panel_stat_tone_colors(.Normal, theme)
+		testing.expect_value(t, normal_fg, theme.ink)
+		testing.expect_value(t, normal_bg, false)
+
+		for tone in ([4]Ui_Stat_Tone{.Elevated, .High, .Critical, .Cool}) {
+			fg, bg, has_bg := panel_stat_tone_colors(tone, theme)
+			testing.expect(t, has_bg, "non-normal stat tone must have highlight background")
+			testing.expect(t, fg != theme.ink, "non-normal stat tone must use distinct foreground color")
+			testing.expect(t, bg.a > 0 && bg.a < 0.3, "stat highlight background must be a subtle tint")
+		}
+	}
+}

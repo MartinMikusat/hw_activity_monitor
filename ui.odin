@@ -33,21 +33,34 @@ Ui_Row_Kind :: enum {
 	Note,
 }
 
+Ui_Stat_Tone :: enum u8 {
+	Normal,
+	Elevated,
+	High,
+	Critical,
+	Cool,
+}
+
 Ui_Row :: struct {
-	kind:          Ui_Row_Kind,
-	key:           string, // group name; empty on header rows
-	pid:           i32,    // process rows only
-	rank:          int,    // 1-based: group rank, or rank inside its group
-	name:          string,
-	cpu:           string, // stat columns, empty on header and note rows
-	gpu:           string,
-	memory:        string,
-	window_cpu:    string, // "avg 9.0%" over the history window
-	window_memory: string, // "+340.0 MB" growth over the history window
-	spark:         []f32,  // windowed CPU series, oldest first; group rows only
-	spark_memory:  []f32,  // windowed footprint series, oldest first; group rows only
-	cpu_peak:      f64,    // windowed CPU peak, for the chart's peak marker
-	memory_peak:   u64,    // windowed footprint peak
+	kind:               Ui_Row_Kind,
+	key:                string, // group name; empty on header rows
+	pid:                i32,    // process rows only
+	rank:               int,    // 1-based: group rank, or rank inside its group
+	name:               string,
+	cpu:                string, // stat columns, empty on header and note rows
+	gpu:                string,
+	memory:             string,
+	window_cpu:         string, // "avg 9.0%" over the history window
+	window_memory:      string, // "+340.0 MB" growth over the history window
+	cpu_tone:           Ui_Stat_Tone,
+	gpu_tone:           Ui_Stat_Tone,
+	memory_tone:        Ui_Stat_Tone,
+	window_cpu_tone:    Ui_Stat_Tone,
+	window_memory_tone: Ui_Stat_Tone,
+	spark:              []f32,  // windowed CPU series, oldest first; group rows only
+	spark_memory:       []f32,  // windowed footprint series, oldest first; group rows only
+	cpu_peak:           f64,    // windowed CPU peak, for the chart's peak marker
+	memory_peak:        u64,    // windowed footprint peak
 }
 
 // Stat_Selection is which of the five stat columns the panel shows. Group rows
@@ -155,6 +168,51 @@ ui_group_urgency :: proc(cpu_avg: f64, memory_bytes: u64, config: Config) -> f64
 // values because history is kept per group.
 ui_process_urgency :: proc(sample: Process_Sample, config: Config) -> f64 {
 	return ui_group_urgency(sample.cpu_fraction * 100, sample.memory_bytes, config)
+}
+
+ui_cpu_tone :: proc(percent: f64, config: Config) -> Ui_Stat_Tone {
+	budget := config.cpu_percent > 0 ? config.cpu_percent : 60.0
+	ratio := percent / budget
+	switch {
+	case ratio >= 1.0:
+		return .Critical
+	case ratio >= 0.5:
+		return .High
+	case ratio >= 0.2:
+		return .Elevated
+	}
+	return .Normal
+}
+
+ui_memory_tone :: proc(memory_bytes: u64, config: Config) -> Ui_Stat_Tone {
+	budget_mb := config.memory_mb > 0 ? config.memory_mb : 4096.0
+	ratio := f64(memory_bytes) / (budget_mb * f64(1 << 20))
+	switch {
+	case ratio >= 1.0:
+		return .Critical
+	case ratio >= 0.5:
+		return .High
+	case ratio >= 0.2:
+		return .Elevated
+	}
+	return .Normal
+}
+
+ui_memory_delta_tone :: proc(delta_bytes: i64, config: Config) -> Ui_Stat_Tone {
+	budget_mb := config.memory_mb > 0 ? config.memory_mb : 4096.0
+	budget_bytes := budget_mb * f64(1 << 20)
+	ratio := f64(delta_bytes) / budget_bytes
+	switch {
+	case ratio >= 0.25:
+		return .Critical
+	case ratio >= 0.10:
+		return .High
+	case ratio >= 0.025:
+		return .Elevated
+	case ratio <= -0.025:
+		return .Cool
+	}
+	return .Normal
 }
 
 Ranked_Group :: struct {
@@ -387,6 +445,7 @@ ui_build_rows :: proc(
 		}
 		if stats.cpu {
 			row.cpu = percent_text(group.cpu_percent, allocator)
+			row.cpu_tone = ui_cpu_tone(group.cpu_percent, options.config)
 		}
 		if stats.gpu {
 			// The group's GPU load is its members' current GPU time; the history
@@ -398,14 +457,17 @@ ui_build_rows :: proc(
 				}
 			}
 			row.gpu = percent_text(group_gpu * 100, allocator)
+			row.gpu_tone = ui_cpu_tone(group_gpu * 100, options.config)
 		}
 		if stats.memory {
 			row.memory = format_bytes(group.memory_bytes, allocator)
+			row.memory_tone = ui_memory_tone(group.memory_bytes, options.config)
 		}
 		if trend_index, found := trend_by_name[group.name]; found {
 			trend := trends[trend_index]
 			if stats.window_cpu {
 				row.window_cpu = percent_text(trend.cpu_avg, allocator)
+				row.window_cpu_tone = ui_cpu_tone(trend.cpu_avg, options.config)
 				row.cpu_peak = trend.cpu_peak
 				row.memory_peak = trend.memory_peak
 				if len(trend.samples) >= 2 {
@@ -419,6 +481,7 @@ ui_build_rows :: proc(
 			}
 			if stats.window_memory {
 				row.window_memory = format_bytes_delta(trend.memory_growth, allocator)
+				row.window_memory_tone = ui_memory_delta_tone(trend.memory_growth, options.config)
 			}
 		}
 		append(&rows, row)
@@ -499,12 +562,15 @@ ui_build_rows :: proc(
 			}
 			if stats.cpu {
 				process_row.cpu = percent_text(member.cpu_fraction * 100, allocator)
+				process_row.cpu_tone = ui_cpu_tone(member.cpu_fraction * 100, options.config)
 			}
 			if stats.gpu {
 				process_row.gpu = percent_text(member.gpu_fraction * 100, allocator)
+				process_row.gpu_tone = ui_cpu_tone(member.gpu_fraction * 100, options.config)
 			}
 			if stats.memory {
 				process_row.memory = format_bytes(member.memory_bytes, allocator)
+				process_row.memory_tone = ui_memory_tone(member.memory_bytes, options.config)
 			}
 			append(&rows, process_row)
 		}

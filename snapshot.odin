@@ -215,46 +215,60 @@ SNAPSHOT_MEM_3 := [?]f32{620e6, 625e6, 630e6, 628e6, 635e6, 640e6, 638e6, 642e6}
 
 @(private="file")
 snapshot_sample_rows :: proc() -> []Ui_Row {
+	cfg := config_defaults()
 	rows := make([]Ui_Row, 10)
 	rows[0] = {kind = .Header, name = "CPU 48% · 412 processes"}
 	rows[1] = {
 		kind = .Group, key = "Google Chrome", rank = 1, name = "Google Chrome (6)",
-		cpu = "142%", memory = "3.2 GB", window_cpu = "118%", window_memory = "+420 MB",
-		spark = SNAPSHOT_CPU_1[:], spark_memory = SNAPSHOT_MEM_1[:], cpu_peak = 148, memory_peak = 3_250_000_000,
+		cpu = "142%", memory = "4.8 GB", window_cpu = "118%", window_memory = "+1.2 GB",
+		cpu_tone = ui_cpu_tone(142, cfg), memory_tone = ui_memory_tone(4800 << 20, cfg),
+		window_cpu_tone = ui_cpu_tone(118, cfg), window_memory_tone = ui_memory_delta_tone(1200 << 20, cfg),
+		spark = SNAPSHOT_CPU_1[:], spark_memory = SNAPSHOT_MEM_1[:], cpu_peak = 148, memory_peak = 4_800_000_000,
 	}
 	rows[2] = {
 		kind = .Process, key = "Google Chrome", pid = 1042, rank = 1, name = "Renderer — github.com",
-		cpu = "76%", memory = "1.4 GB", window_cpu = "64%", window_memory = "+210 MB",
+		cpu = "76%", memory = "2.4 GB",
+		cpu_tone = ui_cpu_tone(76, cfg), memory_tone = ui_memory_tone(2400 << 20, cfg),
 	}
 	rows[3] = {
 		kind = .Process, key = "Google Chrome", pid = 1088, rank = 2, name = "GPU Process",
-		cpu = "41%", memory = "890 MB", window_cpu = "36%", window_memory = "+140 MB",
+		cpu = "41%", memory = "890 MB",
+		cpu_tone = ui_cpu_tone(41, cfg), memory_tone = ui_memory_tone(890 << 20, cfg),
 	}
 	rows[4] = {
 		kind = .Note, key = "Google Chrome", name = "… and 4 more",
 	}
 	rows[5] = {
 		kind = .Group, key = "odin", rank = 2, name = "odin (2)",
-		cpu = "35%", memory = "1.6 GB", window_cpu = "31%", window_memory = "+180 MB",
-		spark = SNAPSHOT_CPU_2[:], spark_memory = SNAPSHOT_MEM_2[:], cpu_peak = 45, memory_peak = 1_620_000_000,
+		cpu = "35%", memory = "2.6 GB", window_cpu = "31%", window_memory = "+480 MB",
+		cpu_tone = ui_cpu_tone(35, cfg), memory_tone = ui_memory_tone(2600 << 20, cfg),
+		window_cpu_tone = ui_cpu_tone(31, cfg), window_memory_tone = ui_memory_delta_tone(480 << 20, cfg),
+		spark = SNAPSHOT_CPU_2[:], spark_memory = SNAPSHOT_MEM_2[:], cpu_peak = 45, memory_peak = 2_620_000_000,
 	}
 	rows[6] = {
 		kind = .Process, key = "odin", pid = 2410, rank = 1, name = "build hw_activity_monitor",
-		cpu = "31%", memory = "1.3 GB", window_cpu = "28%", window_memory = "+165 MB",
+		cpu = "31%", memory = "1.3 GB",
+		cpu_tone = ui_cpu_tone(31, cfg), memory_tone = ui_memory_tone(1300 << 20, cfg),
 	}
 	rows[7] = {
 		kind = .Group, key = "WindowServer", rank = 3, name = "WindowServer",
-		cpu = "14%", memory = "642 MB", window_cpu = "10%", window_memory = "+22 MB",
+		cpu = "14%", memory = "642 MB", window_cpu = "10%", window_memory = "+180 MB",
+		cpu_tone = ui_cpu_tone(14, cfg), memory_tone = ui_memory_tone(642 << 20, cfg),
+		window_cpu_tone = ui_cpu_tone(10, cfg), window_memory_tone = ui_memory_delta_tone(180 << 20, cfg),
 		spark = SNAPSHOT_CPU_3[:], spark_memory = SNAPSHOT_MEM_3[:], cpu_peak = 14, memory_peak = 642_000_000,
 	}
 	rows[8] = {
 		kind = .Group, key = "Ghostty", rank = 4, name = "Ghostty",
-		cpu = "6.2%", memory = "418 MB", window_cpu = "5.4%", window_memory = "+8 MB",
+		cpu = "6.2%", memory = "418 MB", window_cpu = "5.4%", window_memory = "-320 MB",
+		cpu_tone = ui_cpu_tone(6.2, cfg), memory_tone = ui_memory_tone(418 << 20, cfg),
+		window_cpu_tone = ui_cpu_tone(5.4, cfg), window_memory_tone = ui_memory_delta_tone(-(320 << 20), cfg),
 		spark = SNAPSHOT_CPU_3[:], spark_memory = SNAPSHOT_MEM_3[:], cpu_peak = 9, memory_peak = 418_000_000,
 	}
 	rows[9] = {
 		kind = .Group, key = "Finder", rank = 5, name = "Finder",
 		cpu = "1.4%", memory = "184 MB", window_cpu = "1.2%", window_memory = "0 MB",
+		cpu_tone = ui_cpu_tone(1.4, cfg), memory_tone = ui_memory_tone(184 << 20, cfg),
+		window_cpu_tone = ui_cpu_tone(1.2, cfg), window_memory_tone = ui_memory_delta_tone(0, cfg),
 		spark = SNAPSHOT_CPU_3[:], spark_memory = SNAPSHOT_MEM_3[:], cpu_peak = 3, memory_peak = 184_000_000,
 	}
 	return rows

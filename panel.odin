@@ -1072,6 +1072,54 @@ panel_rank_text_color :: proc(row: Ui_Row, t: hw_interface.Theme) -> hw_interfac
 	}
 }
 
+panel_stat_tone_colors :: proc(tone: Ui_Stat_Tone, t: hw_interface.Theme) -> (fg: hw_interface.Color, bg: hw_interface.Color, has_bg: bool) {
+	dark := panel_theme_is_dark(t)
+	switch tone {
+	case .Normal:
+		return t.ink, {}, false
+	case .Elevated:
+		if dark {
+			fg = hw_interface.rgb(0xF5C842)
+			return fg, hw_interface.with_opacity(fg, 0.10), true
+		}
+		return hw_interface.rgb(0x9A6700), hw_interface.with_opacity(hw_interface.rgb(0xEAB308), 0.15), true
+	case .High:
+		if dark {
+			return hw_interface.rgb(0xFF922B), hw_interface.with_opacity(t.orange, 0.14), true
+		}
+		return hw_interface.rgb(0xC2410C), hw_interface.with_opacity(hw_interface.rgb(0xF97316), 0.14), true
+	case .Critical:
+		if dark {
+			return hw_interface.rgb(0xFF5247), hw_interface.with_opacity(t.accent, 0.18), true
+		}
+		return hw_interface.rgb(0xCC0000), hw_interface.with_opacity(t.accent, 0.12), true
+	case .Cool:
+		if dark {
+			fg = hw_interface.rgb(0x34D399)
+			return fg, hw_interface.with_opacity(fg, 0.12), true
+		}
+		return hw_interface.rgb(0x15803D), hw_interface.with_opacity(hw_interface.rgb(0x16A34A), 0.12), true
+	}
+	return t.ink, {}, false
+}
+
+panel_draw_stat_cell :: proc(
+	scene: ^hw_interface.Scene,
+	bounds: hw_interface.Rect,
+	text: string,
+	tone: Ui_Stat_Tone,
+	m: Panel_Metrics,
+) {
+	t := scene.theme
+	fg, bg, has_bg := panel_stat_tone_colors(tone, t)
+	if has_bg {
+		pad_x := min(f32(2), max(f32(1), math.floor(m.row_gap * 0.35)))
+		bg_rect := hw_interface.Rect{bounds.x - pad_x, bounds.y + 2, bounds.w + pad_x * 2, max(2, bounds.h - 5)}
+		hw_interface.rounded_rect(scene, bg_rect, bg)
+	}
+	hw_interface.label(scene, bounds, text, m.font_size, fg, .Mono, .Right)
+}
+
 panel_draw_popover_rows :: proc(
 	scene: ^hw_interface.Scene,
 	viewport: hw_interface.Rect,
@@ -1134,17 +1182,17 @@ panel_draw_data_row :: proc(
 	hw_interface.label(scene, name_rect, row.name, m.font_size, name_color, name_weight, .Left)
 
 	if stats.cpu && row.cpu != "" {
-		hw_interface.label(scene, cols.cpu, row.cpu, m.font_size, t.ink, .Mono, .Right)
+		panel_draw_stat_cell(scene, cols.cpu, row.cpu, row.cpu_tone, m)
 	}
 	if stats.gpu && row.gpu != "" {
-		hw_interface.label(scene, cols.gpu, row.gpu, m.font_size, t.ink, .Mono, .Right)
+		panel_draw_stat_cell(scene, cols.gpu, row.gpu, row.gpu_tone, m)
 	}
 	if stats.memory && row.memory != "" {
-		hw_interface.label(scene, cols.memory, row.memory, m.font_size, t.ink, .Mono, .Right)
+		panel_draw_stat_cell(scene, cols.memory, row.memory, row.memory_tone, m)
 	}
 	if stats.window_cpu {
 		if row.window_cpu != "" {
-			hw_interface.label(scene, cols.window_cpu, row.window_cpu, m.font_size, t.ink, .Mono, .Right)
+			panel_draw_stat_cell(scene, cols.window_cpu, row.window_cpu, row.window_cpu_tone, m)
 		}
 		if show_spark && len(row.spark) >= 2 {
 			spark_box := hw_interface.Rect{cols.spark.x, row_rect.y, cols.spark.w, max(4, row_rect.h - 1)}
@@ -1163,7 +1211,7 @@ panel_draw_data_row :: proc(
 		}
 	}
 	if stats.window_memory && row.window_memory != "" {
-		hw_interface.label(scene, cols.window_memory, row.window_memory, m.font_size, t.ink, .Mono, .Right)
+		panel_draw_stat_cell(scene, cols.window_memory, row.window_memory, row.window_memory_tone, m)
 	}
 }
 

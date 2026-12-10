@@ -470,3 +470,45 @@ test_ui_display_prunes_a_group_after_the_window :: proc(t: ^testing.T) {
 	ui_display_destroy(state)
 	free(state)
 }
+
+@(test)
+test_ui_stat_tones_follow_configured_budgets :: proc(t: ^testing.T) {
+	cfg := config_defaults() // 60% CPU, 4096 MB memory
+
+	testing.expect_value(t, ui_cpu_tone(5.0, cfg), Ui_Stat_Tone.Normal)
+	testing.expect_value(t, ui_cpu_tone(15.0, cfg), Ui_Stat_Tone.Elevated)
+	testing.expect_value(t, ui_cpu_tone(35.0, cfg), Ui_Stat_Tone.High)
+	testing.expect_value(t, ui_cpu_tone(76.0, cfg), Ui_Stat_Tone.Critical)
+
+	testing.expect_value(t, ui_memory_tone(400 << 20, cfg), Ui_Stat_Tone.Normal)
+	testing.expect_value(t, ui_memory_tone(1024 << 20, cfg), Ui_Stat_Tone.Elevated)
+	testing.expect_value(t, ui_memory_tone(2500 << 20, cfg), Ui_Stat_Tone.High)
+	testing.expect_value(t, ui_memory_tone(5000 << 20, cfg), Ui_Stat_Tone.Critical)
+
+	testing.expect_value(t, ui_memory_delta_tone(15 << 20, cfg), Ui_Stat_Tone.Normal)
+	testing.expect_value(t, ui_memory_delta_tone(150 << 20, cfg), Ui_Stat_Tone.Elevated)
+	testing.expect_value(t, ui_memory_delta_tone(500 << 20, cfg), Ui_Stat_Tone.High)
+	testing.expect_value(t, ui_memory_delta_tone(1200 << 20, cfg), Ui_Stat_Tone.Critical)
+	testing.expect_value(t, ui_memory_delta_tone(-(200 << 20), cfg), Ui_Stat_Tone.Cool)
+
+	// Built rows carry individual tones for both group and process rows.
+	defer free_all(context.temp_allocator)
+	state := test_display()
+	defer {
+		ui_display_destroy(state)
+		free(state)
+	}
+	samples := []Process_Sample{
+		{pid = 10, name = "hot", cpu_fraction = 1.0, memory_bytes = 6000 << 20},
+	}
+	trends := []Group_Trend{
+		{name = "hot", cpu_avg = 75.0, memory_growth = 1500 << 20},
+	}
+	rows := ui_build_rows(group_samples(samples), samples, trends, test_options(50, 1, state), context.temp_allocator)
+	testing.expect_value(t, rows[1].cpu_tone, Ui_Stat_Tone.Critical)
+	testing.expect_value(t, rows[1].memory_tone, Ui_Stat_Tone.Critical)
+	testing.expect_value(t, rows[1].window_cpu_tone, Ui_Stat_Tone.Critical)
+	testing.expect_value(t, rows[1].window_memory_tone, Ui_Stat_Tone.Critical)
+	testing.expect_value(t, rows[2].cpu_tone, Ui_Stat_Tone.Critical)
+	testing.expect_value(t, rows[2].memory_tone, Ui_Stat_Tone.Critical)
+}
