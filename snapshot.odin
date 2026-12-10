@@ -470,7 +470,7 @@ run_dev_list_ids :: proc(view: string, dark: bool) -> bool {
 	return true
 }
 
-run_dev_capture :: proc(spec, out_dir, view: string, dark: bool, pad_pt, scale: f32) -> bool {
+run_dev_capture :: proc(spec, out_dir, view: string, dark: bool, pad_pt, scale: f32, apply_edits: string = "", dev_overlay_id: string = "") -> bool {
 	target_dir := out_dir if out_dir != "" else "/tmp/hw_activity_monitor_capture"
 	if err := os.make_directory_all(target_dir); err != nil && err != .Exist {
 		fmt.eprintln("[dev-capture] could not create output dir:", target_dir, err)
@@ -498,6 +498,17 @@ run_dev_capture :: proc(spec, out_dir, view: string, dark: bool, pad_pt, scale: 
 	defer {
 		hw_interface.scene_destroy(scene)
 		free(scene)
+	}
+	scene.theme = panel_theme_for(dark, f32(FONT_SIZE_DEFAULT))
+	if apply_edits != "" {
+		if _, loaded_ok := hw_interface.dev_load_overrides_file(scene, apply_edits); !loaded_ok {
+			fmt.eprintln("[dev-capture] failed to load edits file:", apply_edits)
+			return false
+		}
+	}
+	if dev_overlay_id != "" {
+		hw_interface.dev_set_active(scene, true)
+		scene.dev.selected_id = dev_overlay_id
 	}
 	if _, ok := dev_compose_view(scene, view, dark); !ok {
 		return false

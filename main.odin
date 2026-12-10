@@ -93,6 +93,8 @@ main :: proc() {
 	capture_theme := "light"
 	capture_pad: f32 = 16
 	capture_scale: f32 = 2
+	capture_apply_edits := ""
+	capture_dev_overlay := ""
 	for argument in os.args[1:] {
 		switch {
 		case argument == "--once":
@@ -120,10 +122,14 @@ main :: proc() {
 			if v, ok := parse_f32_arg(argument[len("--scale="):]); ok {
 				capture_scale = v
 			}
+		case strings.has_prefix(argument, "--apply-edits="):
+			capture_apply_edits = argument[len("--apply-edits="):]
+		case strings.has_prefix(argument, "--dev-overlay="):
+			capture_dev_overlay = argument[len("--dev-overlay="):]
 		case strings.has_prefix(argument, "--config="):
 			config_path_override = argument[len("--config="):]
 		case:
-			fmt.eprintln("usage: hw_activity_monitor [--once] [--version] [--snapshot=DIR] [--list-ids] [--capture=all|ID,...] [--capture-out=DIR] [--view=popover|maximized|maximized_8h|popover_8h|settings] [--theme=light|dark] [--pad=PT] [--scale=N] [--config=PATH]")
+			fmt.eprintln("usage: hw_activity_monitor [--once] [--version] [--snapshot=DIR] [--list-ids] [--capture=all|ID,...] [--capture-out=DIR] [--view=popover|maximized|maximized_8h|popover_8h|settings] [--theme=light|dark] [--pad=PT] [--scale=N] [--apply-edits=FILE] [--dev-overlay=ID] [--config=PATH]")
 			os.exit(2)
 		}
 	}
@@ -136,7 +142,7 @@ main :: proc() {
 	}
 
 	if capture_spec != "" {
-		if !run_dev_capture(capture_spec, capture_out, capture_view, capture_theme == "dark", capture_pad, capture_scale) {
+		if !run_dev_capture(capture_spec, capture_out, capture_view, capture_theme == "dark", capture_pad, capture_scale, capture_apply_edits, capture_dev_overlay) {
 			os.exit(1)
 		}
 		return

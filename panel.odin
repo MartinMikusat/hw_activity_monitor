@@ -952,9 +952,10 @@ panel_button :: proc(
 	font_size: f32,
 	disabled := false,
 	accent_bar := false,
+	loc := #caller_location,
 ) {
 	t := scene.theme
-	if face, ok := hw_interface.button_face(scene, id, bounds, title, fill, disabled = disabled); ok {
+	if face, ok := hw_interface.button_face(scene, id, bounds, title, fill, disabled = disabled, loc = loc); ok {
 		ink := t.disabled_ink if disabled else hw_interface.swiss_ink_for_fill(t, fill)
 		caption := hw_interface.Rect{face.x + 4, face.y, max(1, face.w - 8), face.h}
 		hw_interface.label(scene, caption, title, font_size, ink, hw_interface.control_label_weight(t), .Center, fit = true)
