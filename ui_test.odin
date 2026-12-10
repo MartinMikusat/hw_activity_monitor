@@ -472,43 +472,74 @@ test_ui_display_prunes_a_group_after_the_window :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_ui_stat_tones_follow_configured_budgets :: proc(t: ^testing.T) {
-	cfg := config_defaults() // 60% CPU, 4096 MB memory
-
-	testing.expect_value(t, ui_cpu_tone(5.0, cfg), Ui_Stat_Tone.Normal)
-	testing.expect_value(t, ui_cpu_tone(15.0, cfg), Ui_Stat_Tone.Elevated)
-	testing.expect_value(t, ui_cpu_tone(35.0, cfg), Ui_Stat_Tone.High)
-	testing.expect_value(t, ui_cpu_tone(76.0, cfg), Ui_Stat_Tone.Critical)
-
-	testing.expect_value(t, ui_memory_tone(400 << 20, cfg), Ui_Stat_Tone.Normal)
-	testing.expect_value(t, ui_memory_tone(1024 << 20, cfg), Ui_Stat_Tone.Elevated)
-	testing.expect_value(t, ui_memory_tone(2500 << 20, cfg), Ui_Stat_Tone.High)
-	testing.expect_value(t, ui_memory_tone(5000 << 20, cfg), Ui_Stat_Tone.Critical)
-
-	testing.expect_value(t, ui_memory_delta_tone(15 << 20, cfg), Ui_Stat_Tone.Normal)
-	testing.expect_value(t, ui_memory_delta_tone(150 << 20, cfg), Ui_Stat_Tone.Elevated)
-	testing.expect_value(t, ui_memory_delta_tone(500 << 20, cfg), Ui_Stat_Tone.High)
-	testing.expect_value(t, ui_memory_delta_tone(1200 << 20, cfg), Ui_Stat_Tone.Critical)
-	testing.expect_value(t, ui_memory_delta_tone(-(200 << 20), cfg), Ui_Stat_Tone.Cool)
-
-	// Built rows carry individual tones for both group and process rows.
+test_ui_stat_ranks_rank_each_column_independently :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	state := test_display()
 	defer {
 		ui_display_destroy(state)
 		free(state)
 	}
+	// Group "mem_heavy" wins overall rank via memory, while "cpu_heavy" wins CPU.
+	// Zero GPU stays unranked (0). Process rows are ranked across all groups.
 	samples := []Process_Sample{
-		{pid = 10, name = "hot", cpu_fraction = 1.0, memory_bytes = 6000 << 20},
+		{pid = 10, name = "mem_heavy", cpu_fraction = 0.02, memory_bytes = 3000 << 20},
+		{pid = 11, name = "mem_heavy", cpu_fraction = 0.01, memory_bytes = 600 << 20},
+		{pid = 20, name = "cpu_heavy", cpu_fraction = 0.54, memory_bytes = 150 << 20},
+		{pid = 30, name = "mid", cpu_fraction = 0.20, memory_bytes = 900 << 20},
 	}
 	trends := []Group_Trend{
-		{name = "hot", cpu_avg = 75.0, memory_growth = 1500 << 20},
+		{name = "mem_heavy", cpu_avg = 3.0, memory_growth = 10 << 20},
+		{name = "cpu_heavy", cpu_avg = 25.0, memory_growth = 500 << 20},
+		{name = "mid", cpu_avg = 15.0, memory_growth = -(50 << 20)},
 	}
-	rows := ui_build_rows(group_samples(samples), samples, trends, test_options(50, 1, state), context.temp_allocator)
-	testing.expect_value(t, rows[1].cpu_tone, Ui_Stat_Tone.Critical)
-	testing.expect_value(t, rows[1].memory_tone, Ui_Stat_Tone.Critical)
-	testing.expect_value(t, rows[1].window_cpu_tone, Ui_Stat_Tone.Critical)
-	testing.expect_value(t, rows[1].window_memory_tone, Ui_Stat_Tone.Critical)
-	testing.expect_value(t, rows[2].cpu_tone, Ui_Stat_Tone.Critical)
-	testing.expect_value(t, rows[2].memory_tone, Ui_Stat_Tone.Critical)
+	rows := ui_build_rows(group_samples(samples), samples, trends, test_options(30, len(samples), state), context.temp_allocator)
+
+	find_group :: proc(rs: []Ui_Row, key: string) -> Ui_Row {
+		for r in rs {
+			if r.kind == .Group && r.key == key {
+				return r
+			}
+		}
+		return {}
+	}
+	find_proc :: proc(rs: []Ui_Row, pid: i32) -> Ui_Row {
+		for r in rs {
+			if r.kind == .Process && r.pid == pid {
+				return r
+			}
+		}
+		return {}
+	}
+
+	g_mem := find_group(rows, "mem_heavy")
+	g_cpu := find_group(rows, "cpu_heavy")
+	g_mid := find_group(rows, "mid")
+
+	// Independent group column ranks
+	testing.expect_value(t, g_mem.memory_rank, 1)
+	testing.expect_value(t, g_mid.memory_rank, 2)
+	testing.expect_value(t, g_cpu.memory_rank, 3)
+
+	testing.expect_value(t, g_cpu.cpu_rank, 1)
+	testing.expect_value(t, g_mid.cpu_rank, 2)
+	testing.expect_value(t, g_mem.cpu_rank, 3)
+
+	testing.expect_value(t, g_cpu.window_cpu_rank, 1)
+	testing.expect_value(t, g_mid.window_cpu_rank, 2)
+	testing.expect_value(t, g_mem.window_cpu_rank, 3)
+
+	testing.expect_value(t, g_cpu.window_memory_rank, 1)
+	testing.expect_value(t, g_mem.window_memory_rank, 2)
+	testing.expect_value(t, g_mid.window_memory_rank, 0) // negative growth stays unranked
+
+	testing.expect_value(t, g_mem.gpu_rank, 0) // 0.0% GPU stays unranked
+
+	// Independent process column ranks across all groups
+	p10 := find_proc(rows, 10)
+	p20 := find_proc(rows, 20)
+	p30 := find_proc(rows, 30)
+	testing.expect_value(t, p10.memory_rank, 1)
+	testing.expect_value(t, p30.memory_rank, 2)
+	testing.expect_value(t, p20.cpu_rank, 1)
+	testing.expect_value(t, p30.cpu_rank, 2)
 }

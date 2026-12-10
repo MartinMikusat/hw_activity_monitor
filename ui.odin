@@ -33,14 +33,6 @@ Ui_Row_Kind :: enum {
 	Note,
 }
 
-Ui_Stat_Tone :: enum u8 {
-	Normal,
-	Elevated,
-	High,
-	Critical,
-	Cool,
-}
-
 Ui_Row :: struct {
 	kind:               Ui_Row_Kind,
 	key:                string, // group name; empty on header rows
@@ -52,11 +44,11 @@ Ui_Row :: struct {
 	memory:             string,
 	window_cpu:         string, // "avg 9.0%" over the history window
 	window_memory:      string, // "+340.0 MB" growth over the history window
-	cpu_tone:           Ui_Stat_Tone,
-	gpu_tone:           Ui_Stat_Tone,
-	memory_tone:        Ui_Stat_Tone,
-	window_cpu_tone:    Ui_Stat_Tone,
-	window_memory_tone: Ui_Stat_Tone,
+	cpu_rank:           int,    // 1-based per-column rank (groups vs processes separately); 0 = unranked
+	gpu_rank:           int,
+	memory_rank:        int,
+	window_cpu_rank:    int,
+	window_memory_rank: int,
 	spark:              []f32,  // windowed CPU series, oldest first; group rows only
 	spark_memory:       []f32,  // windowed footprint series, oldest first; group rows only
 	cpu_peak:           f64,    // windowed CPU peak, for the chart's peak marker
@@ -170,49 +162,30 @@ ui_process_urgency :: proc(sample: Process_Sample, config: Config) -> f64 {
 	return ui_group_urgency(sample.cpu_fraction * 100, sample.memory_bytes, config)
 }
 
-ui_cpu_tone :: proc(percent: f64, config: Config) -> Ui_Stat_Tone {
-	budget := config.cpu_percent > 0 ? config.cpu_percent : 60.0
-	ratio := percent / budget
-	switch {
-	case ratio >= 1.0:
-		return .Critical
-	case ratio >= 0.5:
-		return .High
-	case ratio >= 0.2:
-		return .Elevated
-	}
-	return .Normal
+Ui_Metric_Entry :: struct {
+	row_index: int,
+	value:     f64,
 }
 
-ui_memory_tone :: proc(memory_bytes: u64, config: Config) -> Ui_Stat_Tone {
-	budget_mb := config.memory_mb > 0 ? config.memory_mb : 4096.0
-	ratio := f64(memory_bytes) / (budget_mb * f64(1 << 20))
-	switch {
-	case ratio >= 1.0:
-		return .Critical
-	case ratio >= 0.5:
-		return .High
-	case ratio >= 0.2:
-		return .Elevated
+// ui_rank_metric_entries assigns 1-based ranks (highest value = 1) to entries
+// whose value is at least min_value, breaking ties by row index.
+ui_rank_metric_entries :: proc(entries: []Ui_Metric_Entry, min_value: f64, stamp: proc(row_index, rank: int, rows: []Ui_Row), rows: []Ui_Row) {
+	ranked := make([dynamic]Ui_Metric_Entry, 0, len(entries), context.temp_allocator)
+	defer delete(ranked)
+	for entry in entries {
+		if entry.value >= min_value {
+			append(&ranked, entry)
+		}
 	}
-	return .Normal
-}
-
-ui_memory_delta_tone :: proc(delta_bytes: i64, config: Config) -> Ui_Stat_Tone {
-	budget_mb := config.memory_mb > 0 ? config.memory_mb : 4096.0
-	budget_bytes := budget_mb * f64(1 << 20)
-	ratio := f64(delta_bytes) / budget_bytes
-	switch {
-	case ratio >= 0.25:
-		return .Critical
-	case ratio >= 0.10:
-		return .High
-	case ratio >= 0.025:
-		return .Elevated
-	case ratio <= -0.025:
-		return .Cool
+	slice.sort_by(ranked[:], proc(a, b: Ui_Metric_Entry) -> bool {
+		if a.value != b.value {
+			return a.value > b.value
+		}
+		return a.row_index < b.row_index
+	})
+	for entry, idx in ranked {
+		stamp(entry.row_index, idx + 1, rows)
 	}
-	return .Normal
 }
 
 Ranked_Group :: struct {
@@ -412,6 +385,25 @@ ui_build_rows :: proc(
 
 	name_chars := panel_name_chars(stats)
 	group_count := 0
+	group_cpu_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	group_gpu_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	group_mem_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	group_wcpu_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	group_wmem_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	proc_cpu_metrics := make([dynamic]Ui_Metric_Entry, 0, 32, context.temp_allocator)
+	proc_gpu_metrics := make([dynamic]Ui_Metric_Entry, 0, 32, context.temp_allocator)
+	proc_mem_metrics := make([dynamic]Ui_Metric_Entry, 0, 32, context.temp_allocator)
+	defer {
+		delete(group_cpu_metrics)
+		delete(group_gpu_metrics)
+		delete(group_mem_metrics)
+		delete(group_wcpu_metrics)
+		delete(group_wmem_metrics)
+		delete(proc_cpu_metrics)
+		delete(proc_gpu_metrics)
+		delete(proc_mem_metrics)
+	}
+
 	for entry in ranked {
 		group := entry.group
 		// The CPU floor is judged on the windowed average, not the instant
@@ -443,9 +435,10 @@ ui_build_rows :: proc(
 				allocator = allocator,
 			),
 		}
+		group_row_index := len(rows)
 		if stats.cpu {
 			row.cpu = percent_text(group.cpu_percent, allocator)
-			row.cpu_tone = ui_cpu_tone(group.cpu_percent, options.config)
+			append(&group_cpu_metrics, Ui_Metric_Entry{group_row_index, group.cpu_percent})
 		}
 		if stats.gpu {
 			// The group's GPU load is its members' current GPU time; the history
@@ -457,17 +450,17 @@ ui_build_rows :: proc(
 				}
 			}
 			row.gpu = percent_text(group_gpu * 100, allocator)
-			row.gpu_tone = ui_cpu_tone(group_gpu * 100, options.config)
+			append(&group_gpu_metrics, Ui_Metric_Entry{group_row_index, group_gpu * 100})
 		}
 		if stats.memory {
 			row.memory = format_bytes(group.memory_bytes, allocator)
-			row.memory_tone = ui_memory_tone(group.memory_bytes, options.config)
+			append(&group_mem_metrics, Ui_Metric_Entry{group_row_index, f64(group.memory_bytes)})
 		}
 		if trend_index, found := trend_by_name[group.name]; found {
 			trend := trends[trend_index]
 			if stats.window_cpu {
 				row.window_cpu = percent_text(trend.cpu_avg, allocator)
-				row.window_cpu_tone = ui_cpu_tone(trend.cpu_avg, options.config)
+				append(&group_wcpu_metrics, Ui_Metric_Entry{group_row_index, trend.cpu_avg})
 				row.cpu_peak = trend.cpu_peak
 				row.memory_peak = trend.memory_peak
 				if len(trend.samples) >= 2 {
@@ -481,7 +474,7 @@ ui_build_rows :: proc(
 			}
 			if stats.window_memory {
 				row.window_memory = format_bytes_delta(trend.memory_growth, allocator)
-				row.window_memory_tone = ui_memory_delta_tone(trend.memory_growth, options.config)
+				append(&group_wmem_metrics, Ui_Metric_Entry{group_row_index, f64(trend.memory_growth)})
 			}
 		}
 		append(&rows, row)
@@ -560,17 +553,18 @@ ui_build_rows :: proc(
 					allocator = allocator,
 				),
 			}
+			proc_row_index := len(rows)
 			if stats.cpu {
 				process_row.cpu = percent_text(member.cpu_fraction * 100, allocator)
-				process_row.cpu_tone = ui_cpu_tone(member.cpu_fraction * 100, options.config)
+				append(&proc_cpu_metrics, Ui_Metric_Entry{proc_row_index, member.cpu_fraction * 100})
 			}
 			if stats.gpu {
 				process_row.gpu = percent_text(member.gpu_fraction * 100, allocator)
-				process_row.gpu_tone = ui_cpu_tone(member.gpu_fraction * 100, options.config)
+				append(&proc_gpu_metrics, Ui_Metric_Entry{proc_row_index, member.gpu_fraction * 100})
 			}
 			if stats.memory {
 				process_row.memory = format_bytes(member.memory_bytes, allocator)
-				process_row.memory_tone = ui_memory_tone(member.memory_bytes, options.config)
+				append(&proc_mem_metrics, Ui_Metric_Entry{proc_row_index, f64(member.memory_bytes)})
 			}
 			append(&rows, process_row)
 		}
@@ -598,6 +592,25 @@ ui_build_rows :: proc(
 			})
 		}
 	}
+
+	// Stamp independent per-column ranks so the top 4 values in each metric
+	// highlight with the same #1 red / #2–4 orange scheme used for rows.
+	// 0.05% excludes values that round to "0.0%".
+	stamp_cpu :: proc(i, r: int, rs: []Ui_Row) { rs[i].cpu_rank = r }
+	stamp_gpu :: proc(i, r: int, rs: []Ui_Row) { rs[i].gpu_rank = r }
+	stamp_mem :: proc(i, r: int, rs: []Ui_Row) { rs[i].memory_rank = r }
+	stamp_wcpu :: proc(i, r: int, rs: []Ui_Row) { rs[i].window_cpu_rank = r }
+	stamp_wmem :: proc(i, r: int, rs: []Ui_Row) { rs[i].window_memory_rank = r }
+
+	ui_rank_metric_entries(group_cpu_metrics[:], 0.05, stamp_cpu, rows[:])
+	ui_rank_metric_entries(group_gpu_metrics[:], 0.05, stamp_gpu, rows[:])
+	ui_rank_metric_entries(group_mem_metrics[:], 1.0, stamp_mem, rows[:])
+	ui_rank_metric_entries(group_wcpu_metrics[:], 0.05, stamp_wcpu, rows[:])
+	ui_rank_metric_entries(group_wmem_metrics[:], 1.0, stamp_wmem, rows[:])
+
+	ui_rank_metric_entries(proc_cpu_metrics[:], 0.05, stamp_cpu, rows[:])
+	ui_rank_metric_entries(proc_gpu_metrics[:], 0.05, stamp_gpu, rows[:])
+	ui_rank_metric_entries(proc_mem_metrics[:], 1.0, stamp_mem, rows[:])
 
 	if group_count == 0 {
 		append(&rows, Ui_Row{kind = .Note, name = fmt.aprintf("All quiet", allocator = allocator)})
