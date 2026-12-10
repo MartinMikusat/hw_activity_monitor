@@ -213,25 +213,19 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 }
 
 @(test)
-panel_stat_rank_colors_highlight_top_four :: proc(t: ^testing.T) {
+panel_stat_rank_color_highlights_top_four :: proc(t: ^testing.T) {
 	for dark in ([2]bool{false, true}) {
 		theme := panel_theme_for(dark)
 		for rank in ([2]int{0, 5}) {
-			fg, _, has_bg := panel_stat_rank_colors(rank, theme)
-			testing.expect_value(t, fg, theme.ink)
-			testing.expect_value(t, has_bg, false)
+			testing.expect_value(t, panel_stat_rank_color(rank, theme), theme.ink)
 		}
 
-		fg1, bg1, has_bg1 := panel_stat_rank_colors(1, theme)
-		testing.expect(t, has_bg1, "rank 1 must have highlight background")
-		testing.expect(t, fg1 != theme.ink, "rank 1 must use distinct foreground color")
-		testing.expect(t, bg1.a > 0 && bg1.a < 0.3, "rank 1 background must be a subtle tint")
+		fg1 := panel_stat_rank_color(1, theme)
+		testing.expect_value(t, fg1, theme.accent)
 
 		for rank in ([3]int{2, 3, 4}) {
-			fg, bg, has_bg := panel_stat_rank_colors(rank, theme)
-			testing.expect(t, has_bg, "ranks 2..4 must have highlight background")
+			fg := panel_stat_rank_color(rank, theme)
 			testing.expect(t, fg != theme.ink && fg != fg1, "ranks 2..4 must use orange foreground distinct from ink and rank 1")
-			testing.expect(t, bg.a > 0 && bg.a < 0.3, "ranks 2..4 background must be a subtle tint")
 		}
 	}
 }

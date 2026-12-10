@@ -1072,21 +1072,17 @@ panel_rank_text_color :: proc(row: Ui_Row, t: hw_interface.Theme) -> hw_interfac
 	}
 }
 
-panel_stat_rank_colors :: proc(rank: int, t: hw_interface.Theme) -> (fg: hw_interface.Color, bg: hw_interface.Color, has_bg: bool) {
-	dark := panel_theme_is_dark(t)
+panel_stat_rank_color :: proc(rank: int, t: hw_interface.Theme) -> hw_interface.Color {
 	switch rank {
 	case 1:
-		if dark {
-			return hw_interface.rgb(0xFF5247), hw_interface.with_opacity(t.accent, 0.18), true
-		}
-		return hw_interface.rgb(0xCC0000), hw_interface.with_opacity(t.accent, 0.12), true
+		return t.accent
 	case 2, 3, 4:
-		if dark {
-			return hw_interface.rgb(0xFF922B), hw_interface.with_opacity(t.orange, 0.14), true
+		if panel_theme_is_dark(t) {
+			return t.orange
 		}
-		return hw_interface.rgb(0xC2410C), hw_interface.with_opacity(hw_interface.rgb(0xF97316), 0.14), true
+		return hw_interface.rgb(0xC2410C)
 	case:
-		return t.ink, {}, false
+		return t.ink
 	}
 }
 
@@ -1097,13 +1093,7 @@ panel_draw_stat_cell :: proc(
 	rank: int,
 	m: Panel_Metrics,
 ) {
-	t := scene.theme
-	fg, bg, has_bg := panel_stat_rank_colors(rank, t)
-	if has_bg {
-		pad_x := min(f32(2), max(f32(1), math.floor(m.row_gap * 0.35)))
-		bg_rect := hw_interface.Rect{bounds.x - pad_x, bounds.y + 2, bounds.w + pad_x * 2, max(2, bounds.h - 5)}
-		hw_interface.rounded_rect(scene, bg_rect, bg)
-	}
+	fg := panel_stat_rank_color(rank, scene.theme)
 	hw_interface.label(scene, bounds, text, m.font_size, fg, .Mono, .Right)
 }
 
