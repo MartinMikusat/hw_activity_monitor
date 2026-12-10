@@ -327,4 +327,32 @@ panel_rollup_maximized_scene_composes_with_range_toggle :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, has_live, "Live segment must be registered in maximized mode")
 	testing.expect(t, has_8h, "8h segment must be registered in maximized mode")
+
+	// Popover 8h scene also registers the range toggle and composes without overflow.
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_compose_scene(
+		scene,
+		{m.panel_width, 320},
+		rows,
+		.Popover,
+		dark = true,
+		now_s = 2.0,
+		font_size = m.font_size,
+		rollup_rows = rollup_rows[:],
+		rollup_header = "8h Overview · 2 groups (1 active, 1 exited) · 6h 20m recorded",
+		range = .Hours_8,
+	)
+	testing.expect(t, !scene.overflow, "8h popover scene overflowed")
+	pop_live := false
+	pop_8h := false
+	for item in hw_interface.controls(scene) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Range_Live) {
+			pop_live = true
+		}
+		if item.id == hw_interface.Id(Panel_Control_Id.Range_8h) {
+			pop_8h = true
+		}
+	}
+	testing.expect(t, pop_live, "Live segment must be registered in popover mode")
+	testing.expect(t, pop_8h, "8h segment must be registered in popover mode")
 }

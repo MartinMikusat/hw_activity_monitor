@@ -1131,7 +1131,7 @@ ui_copy_diagnostics :: proc() {
 	if snapshot == nil {
 		return
 	}
-	text := snapshot.rollup_text if (panel_mode == .Maximized && panel_range == .Hours_8 && snapshot.rollup_text != "") else ui_diagnostics_text(snapshot)
+	text := snapshot.rollup_text if (panel_range == .Hours_8 && snapshot.rollup_text != "") else ui_diagnostics_text(snapshot)
 	pasteboard := msg_id0(objc_getClass("NSPasteboard"), sel_registerName("generalPasteboard"))
 	if pasteboard == nil {
 		return

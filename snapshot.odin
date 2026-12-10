@@ -91,6 +91,23 @@ run_snapshot :: proc(out_dir: string) -> bool {
 		return false
 	}
 
+	// Popover light & dark (8h overview)
+	popover_8h_h := clamp(
+		m.header_height + m.labels_height + m.pad_y * 2 + 12 + f32(len(rollup_rows) * 2) * m.row_stride,
+		m.min_height,
+		m.max_height,
+	)
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_range_motion = {}
+	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_8h_h}, rows, .Popover, false, fmt.tprintf("%s/popover_8h_light.png", out_dir), rollup_rows, rollup_header, .Hours_8) {
+		return false
+	}
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_range_motion = {}
+	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_8h_h}, rows, .Popover, true, fmt.tprintf("%s/popover_8h_dark.png", out_dir), rollup_rows, rollup_header, .Hours_8) {
+		return false
+	}
+
 	// Settings light & dark
 	settings.open = true
 	settings.draft = config_defaults()
@@ -112,7 +129,7 @@ run_snapshot :: proc(out_dir: string) -> bool {
 		return false
 	}
 
-	fmt.printf("[snapshot] wrote 10 PNGs to %s\n", out_dir)
+	fmt.printf("[snapshot] wrote 12 PNGs to %s\n", out_dir)
 	return true
 }
 
