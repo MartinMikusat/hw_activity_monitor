@@ -19,6 +19,13 @@ Theme :: enum {
 	Dark,
 }
 
+// Row_Order controls whether the live table re-sorts automatically on every
+// tick (Live) or holds rows in place until the user clicks Sort (Stable).
+Row_Order :: enum {
+	Live,
+	Stable,
+}
+
 Config :: struct {
 	interval_seconds:  f64,
 	window_seconds:    f64,
@@ -35,6 +42,7 @@ Config :: struct {
 	auto_update:       bool,
 	launch_at_login:   bool,
 	theme:             Theme,
+	row_order:         Row_Order,
 	font_size:         f64,
 }
 
@@ -88,6 +96,7 @@ config_defaults :: proc() -> Config {
 		auto_update       = true,
 		launch_at_login   = true,
 		theme             = .System,
+		row_order         = .Live,
 		font_size         = FONT_SIZE_DEFAULT,
 	}
 }

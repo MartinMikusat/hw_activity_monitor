@@ -39,6 +39,7 @@ Settings :: struct {
 	texts:            [Settings_Field]string, // owned field text
 	editing:          text_input.State,
 	theme_motion:     hw_interface.Segment_Motion,
+	row_order_motion: hw_interface.Segment_Motion,
 	message:          string, // owned status line
 	message_is_error: bool,
 }
@@ -73,6 +74,7 @@ settings_open :: proc() {
 	settings.texts[.Interval] = fmt.aprintf("%.0f", settings.draft.interval_seconds)
 	settings.editing = {}
 	settings.theme_motion = {}
+	settings.row_order_motion = {}
 	settings.message = ""
 	settings.message_is_error = false
 	settings.open = true
@@ -112,6 +114,10 @@ settings_save :: proc() {
 	if ui_state.snapshot != nil {
 		ui_state.snapshot.config.font_size = config.font_size
 		ui_state.snapshot.config.theme = config.theme
+		ui_state.snapshot.config.row_order = config.row_order
+		if config.row_order == .Live {
+			ui_sort_now()
+		}
 	}
 	monitor_request_config(config)
 	settings_close()
@@ -315,6 +321,16 @@ settings_activate :: proc(id: hw_interface.Id) -> bool {
 	case .Settings_Theme_Dark:
 		settings_blur_field()
 		settings.draft.theme = .Dark
+		panel_mark_dirty()
+		return true
+	case .Settings_Order_Live:
+		settings_blur_field()
+		settings.draft.row_order = .Live
+		panel_mark_dirty()
+		return true
+	case .Settings_Order_Stable:
+		settings_blur_field()
+		settings.draft.row_order = .Stable
 		panel_mark_dirty()
 		return true
 	case .Settings_Font_Down:

@@ -354,8 +354,10 @@ ui_build_rows :: proc(
 		trend_by_name[trend.name] = index
 	}
 
-	// Groups are ranked by cumulative urgency, not the instant CPU order the
-	// worker passes in, so the index numbers and highlights reflect the window.
+	// Groups are ranked by urgency. In Live order, instant CPU spikes count
+	// alongside the windowed average so a newly pegging process jumps to the
+	// top immediately; in Stable order, the windowed average keeps ranks calm.
+	live := options.config.row_order == .Live
 	ranked := make([dynamic]Ranked_Group, 0, len(groups), context.temp_allocator)
 	defer delete(ranked)
 	for group in groups {
@@ -363,10 +365,11 @@ ui_build_rows :: proc(
 		if trend_index, found := trend_by_name[group.name]; found {
 			cpu_avg = trends[trend_index].cpu_avg
 		}
+		cpu_rank_value := max(cpu_avg, group.cpu_percent) if live else cpu_avg
 		append(&ranked, Ranked_Group{
 			group   = group,
 			cpu_avg = cpu_avg,
-			urgency = ui_group_urgency(cpu_avg, group.memory_bytes, options.config),
+			urgency = ui_group_urgency(cpu_rank_value, group.memory_bytes, options.config),
 		})
 	}
 	slice.sort_by(ranked[:], proc(a, b: Ranked_Group) -> bool {
@@ -397,27 +400,29 @@ ui_build_rows :: proc(
 		delete(proc_mem_metrics)
 	}
 
-	// Keep already-shown active groups before admitting new ones up to
-	// UI_GROUP_LIMIT, so groups at the cap do not swap in and out as their
-	// ranks cross each other.
+	// In Stable order, keep already-shown active groups before admitting new
+	// ones up to UI_GROUP_LIMIT so groups at the cap do not swap in and out.
+	// In Live order, always take the top UI_GROUP_LIMIT active groups by rank.
 	group_chosen := make([]bool, len(ranked), context.temp_allocator)
 	chosen_groups := 0
-	for entry, idx in ranked {
-		if chosen_groups >= UI_GROUP_LIMIT {
-			break
-		}
-		group := entry.group
-		// The CPU floor is judged on the windowed average, not the instant
-		// sample: a group hovering at the floor would otherwise flicker in and
-		// out of the list (and resize the panel) every tick.
-		cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
-		memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
-		if !cpu_active && !memory_active {
-			continue
-		}
-		if options.display != nil && group.name in options.display.groups {
-			group_chosen[idx] = true
-			chosen_groups += 1
+	if !live {
+		for entry, idx in ranked {
+			if chosen_groups >= UI_GROUP_LIMIT {
+				break
+			}
+			group := entry.group
+			// The CPU floor is judged on the windowed average, not the instant
+			// sample: a group hovering at the floor would otherwise flicker in and
+			// out of the list (and resize the panel) every tick.
+			cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
+			memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
+			if !cpu_active && !memory_active {
+				continue
+			}
+			if options.display != nil && group.name in options.display.groups {
+				group_chosen[idx] = true
+				chosen_groups += 1
+			}
 		}
 	}
 	for entry, idx in ranked {
@@ -428,7 +433,8 @@ ui_build_rows :: proc(
 			continue
 		}
 		group := entry.group
-		cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
+		cpu_check := max(entry.cpu_avg, group.cpu_percent) if live else entry.cpu_avg
+		cpu_active := cpu_check >= UI_GROUP_MIN_PERCENT
 		memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
 		if !cpu_active && !memory_active {
 			continue
@@ -531,20 +537,22 @@ ui_build_rows :: proc(
 			}
 		}
 
-		// Sticky rows: a process that has had a row keeps it while it lives, and
-		// the group keeps the number of rows it has grown to, so processes
-		// crossing the floors or ranking above existing rows do not evict them.
+		// In Stable order, rows are sticky: a process that has had a row keeps
+		// it while it lives, and the group keeps the row count it has grown to.
+		// In Live order, always show the top eligible processes by current rank.
 		display := ui_display_group(options.display, group.name)
 		display.seen = options.now
 		member_chosen := make([]bool, len(ranked_members), context.temp_allocator)
 		chosen_count := 0
-		for member, idx in ranked_members {
-			if chosen_count >= UI_PROCESS_LIMIT_PER_GROUP {
-				break
-			}
-			if ui_display_contains(display.pids[:], member.sample.pid) {
-				member_chosen[idx] = true
-				chosen_count += 1
+		if !live {
+			for member, idx in ranked_members {
+				if chosen_count >= UI_PROCESS_LIMIT_PER_GROUP {
+					break
+				}
+				if ui_display_contains(display.pids[:], member.sample.pid) {
+					member_chosen[idx] = true
+					chosen_count += 1
+				}
 			}
 		}
 		for member, idx in ranked_members {
@@ -556,17 +564,19 @@ ui_build_rows :: proc(
 				chosen_count += 1
 			}
 		}
-		// A row freed by an exit is filled from the ranked members, so the
-		// group's row count stays where it was.
-		target := min(UI_PROCESS_LIMIT_PER_GROUP, max(display.rows, chosen_count))
-		target = min(target, len(ranked_members))
-		for _, idx in ranked_members {
-			if chosen_count >= target {
-				break
-			}
-			if !member_chosen[idx] {
-				member_chosen[idx] = true
-				chosen_count += 1
+		if !live {
+			// A row freed by an exit is filled from the ranked members, so the
+			// group's row count stays where it was.
+			target := min(UI_PROCESS_LIMIT_PER_GROUP, max(display.rows, chosen_count))
+			target = min(target, len(ranked_members))
+			for _, idx in ranked_members {
+				if chosen_count >= target {
+					break
+				}
+				if !member_chosen[idx] {
+					member_chosen[idx] = true
+					chosen_count += 1
+				}
 			}
 		}
 		selected := make([dynamic]Process_Sample, 0, chosen_count, context.temp_allocator)
@@ -575,6 +585,9 @@ ui_build_rows :: proc(
 			if member_chosen[idx] {
 				append(&selected, member.sample)
 			}
+		}
+		if live {
+			display.rows = len(selected)
 		}
 		ui_display_remember(display, selected[:])
 
@@ -618,7 +631,9 @@ ui_build_rows :: proc(
 			}
 		}
 		hidden := len(eligible) - eligible_shown
-		if hidden > 0 {
+		if live {
+			display.note = hidden > 0
+		} else if hidden > 0 {
 			display.note = true
 		}
 		if display.note {
@@ -873,9 +888,13 @@ ui_order_rows :: proc(
 	return ordered[:]
 }
 
-// ui_snapshot_reorder rewrites the snapshot's rows into the panel's stable
-// order. Main thread only.
+// ui_snapshot_reorder rewrites the snapshot's rows into the panel's display
+// order: live rank order when Row_Order.Live is active, or the pinned stable
+// order otherwise. Main thread only.
 ui_snapshot_reorder :: proc(snapshot: ^Ui_Snapshot) {
+	if snapshot.config.row_order == .Live {
+		ui_order_adopt(&panel_order, snapshot.rows)
+	}
 	grace := time.Duration(snapshot.config.window_seconds * f64(time.Second))
 	rows := ui_order_rows(
 		&panel_order,
@@ -922,16 +941,18 @@ ui_groups_text :: proc(
 	for trend in trends {
 		trend_by_name[trend.name] = trend
 	}
+	live := config.row_order == .Live
 	ranked := make([dynamic]Ranked_Group, 0, len(groups), context.temp_allocator)
 	for group in groups {
 		cpu_avg := group.cpu_percent
 		if trend, found := trend_by_name[group.name]; found {
 			cpu_avg = trend.cpu_avg
 		}
+		cpu_rank_value := max(cpu_avg, group.cpu_percent) if live else cpu_avg
 		append(&ranked, Ranked_Group{
 			group   = group,
 			cpu_avg = cpu_avg,
-			urgency = ui_group_urgency(cpu_avg, group.memory_bytes, config),
+			urgency = ui_group_urgency(cpu_rank_value, group.memory_bytes, config),
 		})
 	}
 	slice.sort_by(ranked[:], proc(a, b: Ranked_Group) -> bool {

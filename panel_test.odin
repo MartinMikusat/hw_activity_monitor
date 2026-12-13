@@ -195,6 +195,7 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 	testing.expect(t, !scene.overflow, "settings scene overflowed")
 	has_save := false
 	has_theme := false
+	has_order := false
 	has_font := false
 	for item in hw_interface.controls(scene) {
 		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Save) {
@@ -203,12 +204,16 @@ panel_neo_scenes_compose_without_overflow :: proc(t: ^testing.T) {
 		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Theme_Light) {
 			has_theme = true
 		}
+		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Order_Stable) {
+			has_order = true
+		}
 		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Font_Down) {
 			has_font = true
 		}
 	}
 	testing.expect(t, has_save, "Settings Save button must be registered")
 	testing.expect(t, has_theme, "Settings Theme segmented control must be registered")
+	testing.expect(t, has_order, "Settings Row order segmented control must be registered")
 	testing.expect(t, has_font, "Settings Font size control must be registered")
 }
 

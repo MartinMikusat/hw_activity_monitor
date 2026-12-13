@@ -381,6 +381,7 @@ test_ui_rows_keep_process_rows_once_shown :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	state := test_display()
 	options := test_options(10, 3, state)
+	options.config.row_order = .Stable
 
 	// Two members earn rows on their footprint, a third stays below both floors.
 	first := []Process_Sample{
@@ -419,6 +420,7 @@ test_ui_rows_note_stays_once_shown :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	state := test_display()
 	options := test_options(60, 6, state)
+	options.config.row_order = .Stable
 
 	busy := make([]Process_Sample, 6, context.temp_allocator)
 	for index in 0 ..< 6 {
@@ -565,6 +567,7 @@ test_ui_rows_keep_sticky_processes_at_per_group_limit :: proc(t: ^testing.T) {
 		{pid = 105, name = "browser", cpu_fraction = 0.05, memory_bytes = 600 << 20},
 	}
 	options := test_options(50, len(first), state)
+	options.config.row_order = .Stable
 	rows := ui_build_rows(group_samples(first), first, nil, options, context.temp_allocator)
 	ui_order_adopt(&order, rows)
 	ordered := ui_order_rows(&order, rows, tick_at(0), 600*time.Second, context.temp_allocator)
@@ -635,6 +638,7 @@ test_ui_rows_keep_sticky_groups_at_group_limit :: proc(t: ^testing.T) {
 		}
 	}
 	options := test_options(50, len(first), state)
+	options.config.row_order = .Stable
 	rows := ui_build_rows(group_samples(first), first, nil, options, context.temp_allocator)
 	ui_order_adopt(&order, rows)
 	ordered := ui_order_rows(&order, rows, tick_at(0), 600*time.Second, context.temp_allocator)
@@ -667,4 +671,68 @@ test_ui_rows_keep_sticky_groups_at_group_limit :: proc(t: ^testing.T) {
 	for idx in 0 ..< UI_GROUP_LIMIT {
 		testing.expect_value(t, next_groups[idx], initial_groups[idx])
 	}
+}
+
+@(test)
+test_ui_rows_live_order_admits_spiking_groups_and_processes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	state := test_display()
+	defer {
+		ui_display_destroy(state)
+		free(state)
+	}
+
+	names := [UI_GROUP_LIMIT + 2]string{
+		"g01", "g02", "g03", "g04", "g05", "g06",
+		"g07", "g08", "g09", "g10", "g11", "g12",
+	}
+	first := make([]Process_Sample, len(names), context.temp_allocator)
+	for name, idx in names {
+		first[idx] = {
+			pid          = i32(300 + idx),
+			name         = name,
+			cpu_fraction = f64(len(names)-idx) * 0.05,
+			memory_bytes = 1200 << 20,
+		}
+	}
+	options := test_options(50, len(first), state)
+	testing.expect_value(t, options.config.row_order, Row_Order.Live)
+	_ = ui_build_rows(group_samples(first), first, nil, options, context.temp_allocator)
+
+	// In Live order, g11 spiking above every shown group must immediately
+	// displace g10 and take rank 1.
+	second := make([]Process_Sample, len(names), context.temp_allocator)
+	copy(second, first)
+	second[UI_GROUP_LIMIT].cpu_fraction = 2.0
+	rows := ui_build_rows(group_samples(second), second, nil, options, context.temp_allocator)
+
+	live_groups := make([dynamic]string, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	for row in rows {
+		if row.kind == .Group {
+			append(&live_groups, row.key)
+		}
+	}
+	testing.expect_value(t, len(live_groups), UI_GROUP_LIMIT)
+	testing.expect_value(t, live_groups[0], "g11")
+
+	// Within a group, a spiking 5th process must immediately enter the top 4.
+	proc_first := []Process_Sample{
+		{pid = 400, name = "browser", cpu_fraction = 0.50, memory_bytes = 600 << 20},
+		{pid = 401, name = "browser", cpu_fraction = 0.40, memory_bytes = 600 << 20},
+		{pid = 402, name = "browser", cpu_fraction = 0.30, memory_bytes = 600 << 20},
+		{pid = 403, name = "browser", cpu_fraction = 0.20, memory_bytes = 600 << 20},
+		{pid = 404, name = "browser", cpu_fraction = 0.10, memory_bytes = 600 << 20},
+	}
+	_ = ui_build_rows(group_samples(proc_first), proc_first, nil, options, context.temp_allocator)
+
+	proc_second := []Process_Sample{
+		{pid = 400, name = "browser", cpu_fraction = 0.10, memory_bytes = 600 << 20},
+		{pid = 401, name = "browser", cpu_fraction = 0.20, memory_bytes = 600 << 20},
+		{pid = 402, name = "browser", cpu_fraction = 0.30, memory_bytes = 600 << 20},
+		{pid = 403, name = "browser", cpu_fraction = 0.40, memory_bytes = 600 << 20},
+		{pid = 404, name = "browser", cpu_fraction = 0.90, memory_bytes = 600 << 20},
+	}
+	proc_rows := ui_build_rows(group_samples(proc_second), proc_second, nil, options, context.temp_allocator)
+	testing.expect_value(t, proc_rows[2].pid, i32(404))
+	testing.expect_value(t, proc_rows[3].pid, i32(403))
 }

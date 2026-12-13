@@ -107,6 +107,7 @@ panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
 		field_h + row_sp +
 		field_h + sec_sp +
 		seg_h + row_sp +
+		seg_h + row_sp +
 		btn_h + sec_sp +
 		math.round(18 * u) + math.round(4 * u) +
 		5 * check_h + 4 * check_sp +
@@ -196,6 +197,9 @@ Panel_Control_Id :: enum u64 {
 	Settings_Theme_System,
 	Settings_Theme_Light,
 	Settings_Theme_Dark,
+	Settings_Order_Group,
+	Settings_Order_Live,
+	Settings_Order_Stable,
 	Settings_Font_Down,
 	Settings_Font_Reset,
 	Settings_Font_Up,
@@ -978,6 +982,16 @@ panel_rule_color :: proc(t: hw_interface.Theme, subtle := false) -> hw_interface
 	return hw_interface.with_opacity(base, 0.55) if subtle else base
 }
 
+panel_row_order :: proc() -> Row_Order {
+	if settings.open {
+		return settings.draft.row_order
+	}
+	if ui_state.snapshot != nil {
+		return ui_state.snapshot.config.row_order
+	}
+	return .Live
+}
+
 panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rect, title: string, mode: Panel_Mode, show_controls: bool, m: Panel_Metrics, range: Panel_Range = .Live) {
 	hdr_span := hw_interface.dev_begin(scene, "panel.header", "Header bar")
 	defer hw_interface.dev_end(scene, hdr_span)
@@ -1024,7 +1038,7 @@ panel_draw_header_bar :: proc(scene: ^hw_interface.Scene, card: hw_interface.Rec
 
 		sort_w := math.round(44 * m.unit)
 		right -= sort_w
-		sort_disabled := range == .Hours_8
+		sort_disabled := range == .Hours_8 || panel_row_order() == .Live
 		panel_button(scene, hw_interface.Id(Panel_Control_Id.Sort), {right, btn_y, sort_w, btn_h}, "Sort", t.paper, btn_font, disabled = sort_disabled)
 		right -= gap
 
@@ -1829,6 +1843,24 @@ panel_draw_settings_view :: proc(scene: ^hw_interface.Scene, card: hw_interface.
 		selected_theme_id,
 		motion = &settings.theme_motion,
 		config = {title = "Theme"},
+	)
+	y += m.settings_seg_h + row_sp
+
+	// Row order segmented control (Live vs Stable)
+	hw_interface.label(scene, {x, y, w - m.settings_seg_w - 10, m.settings_seg_h}, "Row order", m.font_settings, t.ink, .Semibold, .Left)
+	order_options := [2]hw_interface.Segment{
+		{id = hw_interface.Id(Panel_Control_Id.Settings_Order_Live), title = "Live"},
+		{id = hw_interface.Id(Panel_Control_Id.Settings_Order_Stable), title = "Stable"},
+	}
+	selected_order_id := hw_interface.Id(Panel_Control_Id.Settings_Order_Stable) if settings.draft.row_order == .Stable else hw_interface.Id(Panel_Control_Id.Settings_Order_Live)
+	hw_interface.segmented(
+		scene,
+		hw_interface.Id(Panel_Control_Id.Settings_Order_Group),
+		{x + w - m.settings_seg_w, y, m.settings_seg_w, m.settings_seg_h},
+		order_options[:],
+		selected_order_id,
+		motion = &settings.row_order_motion,
+		config = {title = "Row order"},
 	)
 	y += m.settings_seg_h + row_sp
 
