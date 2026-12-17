@@ -1108,6 +1108,14 @@ panel_draw_scrollbar_thumb :: proc(scene: ^hw_interface.Scene, bounds: hw_interf
 	hw_interface.rounded_rect(scene, bounds, fill, state.radius)
 }
 
+// panel_stable_viewport reserves the vertical scrollbar gutter unconditionally
+// so table headers, columns, and rows never shift horizontally when auto
+// scrollbars appear or disappear as row counts change.
+panel_stable_viewport :: proc(list_bounds, scroll_viewport: hw_interface.Rect, gutter: f32) -> hw_interface.Rect {
+	stable_w := max(44, list_bounds.w - gutter) if list_bounds.w > gutter else list_bounds.w
+	return {scroll_viewport.x, scroll_viewport.y, min(scroll_viewport.w, stable_w), scroll_viewport.h}
+}
+
 panel_draw_monitor_view :: proc(
 	scene: ^hw_interface.Scene,
 	card: hw_interface.Rect,
@@ -1158,8 +1166,9 @@ panel_draw_monitor_view :: proc(
 	}
 	// Width 0 disables horizontal scrolling so a vertical scrollbar never triggers a horizontal one.
 	hw_interface.scroll_area_layout(scene, &panel.scroll, list_bounds, {0, content_height}, scrollbars = .Auto)
+	table_viewport := panel_stable_viewport(list_bounds, panel.scroll.viewport, hw_interface.scroll_gutter(t))
 
-	labels_strip := hw_interface.Rect{panel.scroll.viewport.x, labels_y, panel.scroll.viewport.w, m.labels_height}
+	labels_strip := hw_interface.Rect{table_viewport.x, labels_y, table_viewport.w, m.labels_height}
 	cols_span := hw_interface.dev_begin(scene, "panel.columns", "Column headers")
 	hw_interface.rounded_rect(scene, labels_strip, t.track)
 	hw_interface.swiss_rule_hairline(scene, labels_strip.x, labels_strip.y + labels_strip.h - 1, labels_strip.w, panel_rule_color(t))
@@ -1192,15 +1201,15 @@ panel_draw_monitor_view :: proc(
 	}
 	hw_interface.scroll_area_surface(scene, &panel.scroll, LIST_SCROLL_IDS, "Process list", now_s = now_s, appearance = scroll_appearance)
 	list_span := hw_interface.dev_begin(scene, "panel.list", "Process list")
-	hw_interface.begin_clip(scene, panel.scroll.viewport)
+	hw_interface.begin_clip(scene, table_viewport)
 	if show_rollup && mode == .Maximized {
-		panel_draw_rollup_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rollup_rows, m)
+		panel_draw_rollup_blocks(scene, table_viewport, panel.scroll.offset.y, rollup_rows, m)
 	} else if show_rollup {
-		panel_draw_rollup_popover_rows(scene, panel.scroll.viewport, panel.scroll.offset.y, rollup_rows, m)
+		panel_draw_rollup_popover_rows(scene, table_viewport, panel.scroll.offset.y, rollup_rows, m)
 	} else if mode == .Maximized {
-		panel_draw_maximized_blocks(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
+		panel_draw_maximized_blocks(scene, table_viewport, panel.scroll.offset.y, rows, stats, m)
 	} else {
-		panel_draw_popover_rows(scene, panel.scroll.viewport, panel.scroll.offset.y, rows, stats, m)
+		panel_draw_popover_rows(scene, table_viewport, panel.scroll.offset.y, rows, stats, m)
 	}
 	hw_interface.end_clip(scene)
 	hw_interface.dev_end(scene, list_span)

@@ -403,3 +403,18 @@ panel_disk_write_columns_and_settings_checkbox :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_cb, "settings scene must register Settings_Check_Disk_Write")
 }
+
+@(test)
+panel_table_width_is_stable_with_or_without_scrollbar :: proc(t: ^testing.T) {
+	list_bounds := hw_interface.Rect{8, 64, 709, 400}
+	gutter := f32(18)
+
+	// Without scrollbar: scroll_area_layout leaves viewport.w == list_bounds.w.
+	without_bar := panel_stable_viewport(list_bounds, list_bounds, gutter)
+	// With vertical scrollbar: scroll_area_layout shrinks viewport.w by gutter.
+	with_bar_scroll := hw_interface.Rect{list_bounds.x, list_bounds.y, list_bounds.w - gutter, list_bounds.h}
+	with_bar := panel_stable_viewport(list_bounds, with_bar_scroll, gutter)
+
+	testing.expect_value(t, without_bar.w, with_bar.w)
+	testing.expect_value(t, without_bar.w, list_bounds.w - gutter)
+}
