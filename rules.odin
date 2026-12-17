@@ -14,44 +14,49 @@ import "core:time"
 
 // One process measured for the current scan.
 Process_Sample :: struct {
-	pid:          i32,
-	name:         string,
-	detail:       string, // what it runs (script, helper role, working directory); empty when the name says it
-	cpu_fraction: f64, // fraction of one core; exceeds 1.0 for multithreaded work
-	gpu_fraction: f64, // fraction of the GPU since the last scan; can exceed 1.0 with concurrent queues
-	memory_bytes: u64, // physical footprint, the number Activity Monitor calls "Memory"
+	pid:            i32,
+	name:           string,
+	detail:         string, // what it runs (script, helper role, working directory); empty when the name says it
+	cpu_fraction:   f64, // fraction of one core; exceeds 1.0 for multithreaded work
+	gpu_fraction:   f64, // fraction of the GPU since the last scan; can exceed 1.0 with concurrent queues
+	memory_bytes:   u64, // physical footprint, the number Activity Monitor calls "Memory"
+	disk_write_bps: f64, // physical disk bytes written per second since the last scan
 }
 
 // All processes sharing one executable name; the unit the rules alert on.
 Group_Sample :: struct {
-	name:         string,
-	count:        int,
-	cpu_percent:  f64,
-	memory_bytes: u64,
-	pids:         [dynamic]i32,
+	name:           string,
+	count:          int,
+	cpu_percent:    f64,
+	memory_bytes:   u64,
+	disk_write_bps: f64,
+	pids:           [dynamic]i32,
 }
 
 Policy :: struct {
-	cpu_percent:  f64, // group CPU budget in percent of one core
-	memory_bytes: u64, // group footprint budget in bytes; 0 disables memory alerts
-	sustained:    time.Duration,
-	cooldown:     time.Duration,
-	safelist:     []string, // substring match against the executable name
+	cpu_percent:    f64, // group CPU budget in percent of one core
+	memory_bytes:   u64, // group footprint budget in bytes; 0 disables memory alerts
+	disk_write_bps: f64, // group disk write budget in bytes/sec; 0 disables disk write alerts
+	sustained:      time.Duration,
+	cooldown:       time.Duration,
+	safelist:       []string, // substring match against the executable name
 }
 
 Alert_Kind :: enum {
 	CPU,
 	Memory,
+	Disk_Write,
 }
 
 Alert :: struct {
-	kind:         Alert_Kind,
-	name:         string,
-	count:        int,
-	cpu_percent:  f64,
-	memory_bytes: u64,
-	sustained:    time.Duration,
-	pids:         [dynamic]i32,
+	kind:           Alert_Kind,
+	name:           string,
+	count:          int,
+	cpu_percent:    f64,
+	memory_bytes:   u64,
+	disk_write_bps: f64,
+	sustained:      time.Duration,
+	pids:           [dynamic]i32,
 }
 
 // group_samples aggregates samples by executable name, highest CPU first. The
@@ -78,6 +83,7 @@ group_samples :: proc(samples: []Process_Sample) -> []Group_Sample {
 		group.count += 1
 		group.cpu_percent += sample.cpu_fraction * 100
 		group.memory_bytes += sample.memory_bytes
+		group.disk_write_bps += max(0.0, sample.disk_write_bps)
 		append(&group.pids, sample.pid)
 	}
 
@@ -110,8 +116,9 @@ Episode :: struct {
 }
 
 Tracker :: struct {
-	episodes_cpu:    map[string]Episode, // keys are cloned and owned by the tracker
-	episodes_memory: map[string]Episode,
+	episodes_cpu:        map[string]Episode, // keys are cloned and owned by the tracker
+	episodes_memory:     map[string]Episode,
+	episodes_disk_write: map[string]Episode,
 }
 
 tracker_destroy :: proc(tracker: ^Tracker) {
@@ -123,6 +130,10 @@ tracker_destroy :: proc(tracker: ^Tracker) {
 		delete(name)
 	}
 	delete(tracker.episodes_memory)
+	for name in tracker.episodes_disk_write {
+		delete(name)
+	}
+	delete(tracker.episodes_disk_write)
 }
 
 // episode_advance updates one dimension's episode for a name and reports the
@@ -157,10 +168,11 @@ episode_advance :: proc(
 // budget and frees their cloned keys, so the next rise starts a fresh episode.
 // A dimension that drops below its own budget resets even if the other one
 // stays hot.
-tracker_forget_stale :: proc(tracker: ^Tracker, above_cpu, above_memory: map[string]struct{}) {
+tracker_forget_stale :: proc(tracker: ^Tracker, above_cpu, above_memory, above_disk_write: map[string]struct{}) {
 	assert(tracker != nil, "tracker required")
 	forget_stale_episodes(&tracker.episodes_cpu, above_cpu)
 	forget_stale_episodes(&tracker.episodes_memory, above_memory)
+	forget_stale_episodes(&tracker.episodes_disk_write, above_disk_write)
 }
 
 forget_stale_episodes :: proc(episodes: ^map[string]Episode, above: map[string]struct{}) {
@@ -194,8 +206,10 @@ tracker_evaluate :: proc(
 	alerts := make([dynamic]Alert, 0, 8, context.temp_allocator)
 	above_cpu := make(map[string]struct{}, context.temp_allocator)
 	above_memory := make(map[string]struct{}, context.temp_allocator)
+	above_disk_write := make(map[string]struct{}, context.temp_allocator)
 	defer delete(above_cpu)
 	defer delete(above_memory)
+	defer delete(above_disk_write)
 
 	for group in groups {
 		if policy_safelisted(group.name, policy.safelist) {
@@ -203,7 +217,8 @@ tracker_evaluate :: proc(
 		}
 		cpu_above := group.cpu_percent >= policy.cpu_percent
 		memory_above := policy.memory_bytes > 0 && group.memory_bytes >= policy.memory_bytes
-		if !cpu_above && !memory_above {
+		disk_write_above := policy.disk_write_bps > 0 && group.disk_write_bps >= policy.disk_write_bps
+		if !cpu_above && !memory_above && !disk_write_above {
 			continue
 		}
 
@@ -211,13 +226,14 @@ tracker_evaluate :: proc(
 			above_cpu[group.name] = {}
 			if elapsed, due := episode_advance(&tracker.episodes_cpu, group.name, now, policy); due {
 				append(&alerts, Alert{
-					kind         = .CPU,
-					name         = group.name,
-					count        = group.count,
-					cpu_percent  = group.cpu_percent,
-					memory_bytes = group.memory_bytes,
-					sustained    = elapsed,
-					pids         = group.pids,
+					kind           = .CPU,
+					name           = group.name,
+					count          = group.count,
+					cpu_percent    = group.cpu_percent,
+					memory_bytes   = group.memory_bytes,
+					disk_write_bps = group.disk_write_bps,
+					sustained      = elapsed,
+					pids           = group.pids,
 				})
 			}
 		}
@@ -225,19 +241,35 @@ tracker_evaluate :: proc(
 			above_memory[group.name] = {}
 			if elapsed, due := episode_advance(&tracker.episodes_memory, group.name, now, policy); due {
 				append(&alerts, Alert{
-					kind         = .Memory,
-					name         = group.name,
-					count        = group.count,
-					cpu_percent  = group.cpu_percent,
-					memory_bytes = group.memory_bytes,
-					sustained    = elapsed,
-					pids         = group.pids,
+					kind           = .Memory,
+					name           = group.name,
+					count          = group.count,
+					cpu_percent    = group.cpu_percent,
+					memory_bytes   = group.memory_bytes,
+					disk_write_bps = group.disk_write_bps,
+					sustained      = elapsed,
+					pids           = group.pids,
+				})
+			}
+		}
+		if disk_write_above {
+			above_disk_write[group.name] = {}
+			if elapsed, due := episode_advance(&tracker.episodes_disk_write, group.name, now, policy); due {
+				append(&alerts, Alert{
+					kind           = .Disk_Write,
+					name           = group.name,
+					count          = group.count,
+					cpu_percent    = group.cpu_percent,
+					memory_bytes   = group.memory_bytes,
+					disk_write_bps = group.disk_write_bps,
+					sustained      = elapsed,
+					pids           = group.pids,
 				})
 			}
 		}
 	}
 
-	tracker_forget_stale(tracker, above_cpu, above_memory)
+	tracker_forget_stale(tracker, above_cpu, above_memory, above_disk_write)
 	return alerts[:]
 }
 
@@ -260,6 +292,8 @@ alert_title :: proc(alert: Alert) -> string {
 		return "Runaway process"
 	case .Memory:
 		return "Runaway memory"
+	case .Disk_Write:
+		return "Runaway disk writes"
 	}
 	return "Runaway process"
 }
@@ -271,6 +305,8 @@ alert_kind_text :: proc(kind: Alert_Kind) -> string {
 		return "cpu"
 	case .Memory:
 		return "memory"
+	case .Disk_Write:
+		return "disk_write"
 	}
 	return "cpu"
 }
@@ -297,6 +333,16 @@ alert_description :: proc(alert: Alert) -> string {
 			alert.count,
 			alert.count == 1 ? "" : "es",
 			format_bytes(alert.memory_bytes),
+			time.duration_minutes(alert.sustained),
+			alert_pid_list(alert),
+		)
+	case .Disk_Write:
+		return fmt.tprintf(
+			"%s — %d process%s writing %s for %.0f min (pids %s)",
+			alert.name,
+			alert.count,
+			alert.count == 1 ? "" : "es",
+			format_bytes_rate(alert.disk_write_bps),
 			time.duration_minutes(alert.sustained),
 			alert_pid_list(alert),
 		)

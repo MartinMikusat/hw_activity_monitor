@@ -2,6 +2,7 @@
 
 package activity_monitor
 
+import "core:strings"
 import "core:testing"
 import "core:time"
 
@@ -735,4 +736,30 @@ test_ui_rows_live_order_admits_spiking_groups_and_processes :: proc(t: ^testing.
 	proc_rows := ui_build_rows(group_samples(proc_second), proc_second, nil, options, context.temp_allocator)
 	testing.expect_value(t, proc_rows[2].pid, i32(404))
 	testing.expect_value(t, proc_rows[3].pid, i32(403))
+}
+
+@(test)
+test_ui_rows_include_disk_write_heavy_idle_group :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	samples := []Process_Sample{
+		{pid = 1, name = "busy", cpu_fraction = 0.5, disk_write_bps = 0},
+		{pid = 2, name = "dumper", cpu_fraction = 0.001, memory_bytes = 32 << 20, disk_write_bps = 100 * f64(1 << 20)},
+	}
+	groups := group_samples(samples)
+	rows := ui_build_rows(groups, samples, nil, test_options(10, 2, test_display()), context.temp_allocator)
+
+	// 100 MB/s against 50 MB/s budget gives urgency 2.0, ranking above 50% CPU (0.83).
+	testing.expect_value(t, len(rows), 5)
+	testing.expect_value(t, rows[1].kind, Ui_Row_Kind.Group)
+	testing.expect_value(t, rows[1].name, "dumper ×1")
+	testing.expect_value(t, rows[1].disk_write, "100.0 MB/s")
+	testing.expect_value(t, rows[1].disk_write_rank, 1)
+	testing.expect_value(t, rows[2].kind, Ui_Row_Kind.Process)
+	testing.expect_value(t, rows[2].disk_write, "100.0 MB/s")
+	testing.expect_value(t, rows[2].disk_write_rank, 1)
+	testing.expect_value(t, rows[3].disk_write, "0 KB/s")
+	testing.expect_value(t, rows[3].disk_write_rank, 0)
+
+	text := ui_groups_text(groups, samples, nil, config_defaults(), context.temp_allocator)
+	testing.expect(t, strings.contains(text, "disk write 100.0 MB/s"), "diagnostics text includes disk write rate")
 }

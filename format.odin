@@ -16,6 +16,13 @@ format_bytes_delta :: proc(delta: i64, allocator := context.temp_allocator) -> s
 	return fmt.aprintf("%s%s", sign, format_bytes(magnitude, context.temp_allocator), allocator = allocator)
 }
 
+// format_bytes_rate renders a byte-per-second rate using the same binary units
+// as format_bytes ("0 KB/s", "12.4 MB/s", "1.24 GB/s").
+format_bytes_rate :: proc(bytes_per_sec: f64, allocator := context.temp_allocator) -> string {
+	clamped := bytes_per_sec if bytes_per_sec > 0 else 0
+	return fmt.aprintf("%s/s", format_bytes(u64(clamped), context.temp_allocator), allocator = allocator)
+}
+
 // format_bytes renders a memory footprint with macOS-style binary units: KB
 // below a MiB, MB below a GiB, GB above. Two decimals separate small GB values
 // ("1.24 GB") while large ones stay short ("12.3 GB").

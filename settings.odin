@@ -298,6 +298,11 @@ settings_activate :: proc(id: hw_interface.Id) -> bool {
 		settings.draft.show_memory = !settings.draft.show_memory
 		panel_mark_dirty()
 		return true
+	case .Settings_Check_Disk_Write:
+		settings_blur_field()
+		settings.draft.show_disk_write = !settings.draft.show_disk_write
+		panel_mark_dirty()
+		return true
 	case .Settings_Check_Window_Cpu:
 		settings_blur_field()
 		settings.draft.show_window_cpu = !settings.draft.show_window_cpu

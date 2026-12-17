@@ -254,50 +254,50 @@ snapshot_sample_rows :: proc() -> []Ui_Row {
 	rows[0] = {kind = .Header, name = "CPU 48% · 412 processes"}
 	rows[1] = {
 		kind = .Group, key = "Google Chrome", rank = 1, name = "Google Chrome (6)",
-		cpu = "35%", memory = "4.8 GB", window_cpu = "118%", window_memory = "+480 MB",
-		cpu_rank = 2, memory_rank = 1, window_cpu_rank = 1, window_memory_rank = 2,
+		cpu = "35%", memory = "4.8 GB", disk_write = "4.2 MB/s", window_cpu = "118%", window_memory = "+480 MB",
+		cpu_rank = 2, memory_rank = 1, disk_write_rank = 2, window_cpu_rank = 1, window_memory_rank = 2,
 		spark = SNAPSHOT_CPU_1[:], spark_memory = SNAPSHOT_MEM_1[:], cpu_peak = 148, memory_peak = 4_800_000_000,
 	}
 	rows[2] = {
 		kind = .Process, key = "Google Chrome", pid = 1042, rank = 1, name = "Renderer — github.com",
-		cpu = "12%", memory = "2.4 GB",
-		cpu_rank = 3, memory_rank = 1,
+		cpu = "12%", memory = "2.4 GB", disk_write = "1.8 MB/s",
+		cpu_rank = 3, memory_rank = 1, disk_write_rank = 2,
 	}
 	rows[3] = {
 		kind = .Process, key = "Google Chrome", pid = 1088, rank = 2, name = "GPU Process",
-		cpu = "19%", memory = "890 MB",
-		cpu_rank = 2, memory_rank = 3,
+		cpu = "19%", memory = "890 MB", disk_write = "120 KB/s",
+		cpu_rank = 2, memory_rank = 3, disk_write_rank = 3,
 	}
 	rows[4] = {
 		kind = .Note, key = "Google Chrome", name = "… and 4 more",
 	}
 	rows[5] = {
 		kind = .Group, key = "odin", rank = 2, name = "odin (2)",
-		cpu = "142%", memory = "2.6 GB", window_cpu = "31%", window_memory = "+1.2 GB",
-		cpu_rank = 1, memory_rank = 2, window_cpu_rank = 2, window_memory_rank = 1,
+		cpu = "142%", memory = "2.6 GB", disk_write = "18.6 MB/s", window_cpu = "31%", window_memory = "+1.2 GB",
+		cpu_rank = 1, memory_rank = 2, disk_write_rank = 1, window_cpu_rank = 2, window_memory_rank = 1,
 		spark = SNAPSHOT_CPU_2[:], spark_memory = SNAPSHOT_MEM_2[:], cpu_peak = 142, memory_peak = 2_620_000_000,
 	}
 	rows[6] = {
 		kind = .Process, key = "odin", pid = 2410, rank = 1, name = "build hw_activity_monitor",
-		cpu = "94%", memory = "1.3 GB",
-		cpu_rank = 1, memory_rank = 2,
+		cpu = "94%", memory = "1.3 GB", disk_write = "18.6 MB/s",
+		cpu_rank = 1, memory_rank = 2, disk_write_rank = 1,
 	}
 	rows[7] = {
 		kind = .Group, key = "WindowServer", rank = 3, name = "WindowServer",
-		cpu = "14%", memory = "642 MB", window_cpu = "10%", window_memory = "+180 MB",
-		cpu_rank = 3, memory_rank = 3, window_cpu_rank = 3, window_memory_rank = 3,
+		cpu = "14%", memory = "642 MB", disk_write = "0 KB/s", window_cpu = "10%", window_memory = "+180 MB",
+		cpu_rank = 3, memory_rank = 3, disk_write_rank = 0, window_cpu_rank = 3, window_memory_rank = 3,
 		spark = SNAPSHOT_CPU_3[:], spark_memory = SNAPSHOT_MEM_3[:], cpu_peak = 14, memory_peak = 642_000_000,
 	}
 	rows[8] = {
 		kind = .Group, key = "Ghostty", rank = 4, name = "Ghostty",
-		cpu = "6.2%", memory = "418 MB", window_cpu = "5.4%", window_memory = "-320 MB",
-		cpu_rank = 4, memory_rank = 4, window_cpu_rank = 4, window_memory_rank = 0,
+		cpu = "6.2%", memory = "418 MB", disk_write = "48 KB/s", window_cpu = "5.4%", window_memory = "-320 MB",
+		cpu_rank = 4, memory_rank = 4, disk_write_rank = 3, window_cpu_rank = 4, window_memory_rank = 0,
 		spark = SNAPSHOT_CPU_3[:], spark_memory = SNAPSHOT_MEM_3[:], cpu_peak = 9, memory_peak = 418_000_000,
 	}
 	rows[9] = {
 		kind = .Group, key = "Finder", rank = 5, name = "Finder",
-		cpu = "1.4%", memory = "184 MB", window_cpu = "1.2%", window_memory = "+12 MB",
-		cpu_rank = 5, memory_rank = 5, window_cpu_rank = 5, window_memory_rank = 4,
+		cpu = "1.4%", memory = "184 MB", disk_write = "12 KB/s", window_cpu = "1.2%", window_memory = "+12 MB",
+		cpu_rank = 5, memory_rank = 5, disk_write_rank = 4, window_cpu_rank = 5, window_memory_rank = 4,
 		spark = SNAPSHOT_CPU_3[:], spark_memory = SNAPSHOT_MEM_3[:], cpu_peak = 3, memory_peak = 184_000_000,
 	}
 	return rows
@@ -351,32 +351,32 @@ snapshot_sample_rollup_rows :: proc() -> []Ui_Rollup_Row {
 		rank = 1, name = "Google Chrome", active = true, active_count = 6,
 		status_text = "Active · 6 proc · 7h 45m",
 		cpu_time_text = "4h 52m", cpu_avg_text = "64%", cpu_peak_text = "148%",
-		mem_avg_text = "3.9 GB", mem_peak_text = "4.8 GB",
-		cpu_time_rank = 1, cpu_avg_rank = 3, cpu_peak_rank = 2, mem_avg_rank = 1, mem_peak_rank = 1,
+		mem_avg_text = "3.9 GB", mem_peak_text = "4.8 GB", disk_write_text = "1.84 GB",
+		cpu_time_rank = 1, cpu_avg_rank = 3, cpu_peak_rank = 2, mem_avg_rank = 1, mem_peak_rank = 1, disk_write_rank = 2,
 		spark = SNAPSHOT_8H_CPU_1[:], spark_memory = SNAPSHOT_8H_MEM_1[:],
 	}
 	rows[1] = {
 		rank = 2, name = "odin", active = false,
 		status_text = "Exited · 2h 45m ago · ran 1h 12m",
 		cpu_time_text = "2h 18m", cpu_avg_text = "192%", cpu_peak_text = "310%",
-		mem_avg_text = "1.8 GB", mem_peak_text = "2.6 GB",
-		cpu_time_rank = 2, cpu_avg_rank = 1, cpu_peak_rank = 1, mem_avg_rank = 2, mem_peak_rank = 2,
+		mem_avg_text = "1.8 GB", mem_peak_text = "2.6 GB", disk_write_text = "4.62 GB",
+		cpu_time_rank = 2, cpu_avg_rank = 1, cpu_peak_rank = 1, mem_avg_rank = 2, mem_peak_rank = 2, disk_write_rank = 1,
 		spark = SNAPSHOT_8H_CPU_2[:], spark_memory = SNAPSHOT_8H_MEM_2[:],
 	}
 	rows[2] = {
 		rank = 3, name = "WindowServer", active = true, active_count = 1,
 		status_text = "Active · 7h 45m",
 		cpu_time_text = "54m", cpu_avg_text = "11%", cpu_peak_text = "16%",
-		mem_avg_text = "624 MB", mem_peak_text = "642 MB",
-		cpu_time_rank = 3, cpu_avg_rank = 4, cpu_peak_rank = 4, mem_avg_rank = 4, mem_peak_rank = 4,
+		mem_avg_text = "624 MB", mem_peak_text = "642 MB", disk_write_text = "12.4 MB",
+		cpu_time_rank = 3, cpu_avg_rank = 4, cpu_peak_rank = 4, mem_avg_rank = 4, mem_peak_rank = 4, disk_write_rank = 4,
 		spark = SNAPSHOT_8H_CPU_3[:], spark_memory = SNAPSHOT_8H_MEM_3[:],
 	}
 	rows[3] = {
 		rank = 4, name = "python3", active = false,
 		status_text = "Exited · 6h 15m ago · ran 48m",
 		cpu_time_text = "41m", cpu_avg_text = "85%", cpu_peak_text = "118%",
-		mem_avg_text = "1.4 GB", mem_peak_text = "1.8 GB",
-		cpu_time_rank = 4, cpu_avg_rank = 2, cpu_peak_rank = 3, mem_avg_rank = 3, mem_peak_rank = 3,
+		mem_avg_text = "1.4 GB", mem_peak_text = "1.8 GB", disk_write_text = "640.0 MB",
+		cpu_time_rank = 4, cpu_avg_rank = 2, cpu_peak_rank = 3, mem_avg_rank = 3, mem_peak_rank = 3, disk_write_rank = 3,
 		spark = SNAPSHOT_8H_CPU_4[:], spark_memory = SNAPSHOT_8H_MEM_4[:],
 	}
 	return rows
