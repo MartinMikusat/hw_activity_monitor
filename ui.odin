@@ -42,11 +42,13 @@ Ui_Row :: struct {
 	cpu:                string, // stat columns, empty on header and note rows
 	gpu:                string,
 	memory:             string,
+	disk_write:         string, // physical disk write rate ("12.4 MB/s")
 	window_cpu:         string, // "avg 9.0%" over the history window
 	window_memory:      string, // "+340.0 MB" growth over the history window
 	cpu_rank:           int,    // 1-based per-column rank (groups vs processes separately); 0 = unranked
 	gpu_rank:           int,
 	memory_rank:        int,
+	disk_write_rank:    int,
 	window_cpu_rank:    int,
 	window_memory_rank: int,
 	spark:              []f32,  // windowed CPU series, oldest first; group rows only
@@ -55,13 +57,14 @@ Ui_Row :: struct {
 	memory_peak:        u64,    // windowed footprint peak
 }
 
-// Stat_Selection is which of the five stat columns the panel shows. Group rows
-// carry all of them; process rows carry instant CPU and memory only, with the
-// window columns left empty so the table stays aligned.
+// Stat_Selection is which of the stat columns the panel shows. Group rows
+// carry all of them; process rows carry instant CPU, GPU, memory, and disk
+// write rate only, with the window columns left empty so the table stays aligned.
 Stat_Selection :: struct {
 	cpu:           bool,
 	gpu:           bool,
 	memory:        bool,
+	disk_write:    bool,
 	window_cpu:    bool,
 	window_memory: bool,
 }
@@ -71,6 +74,7 @@ config_stat_selection :: proc(config: Config) -> Stat_Selection {
 		cpu           = config.show_cpu,
 		gpu           = config.show_gpu,
 		memory        = config.show_memory,
+		disk_write    = config.show_disk_write,
 		window_cpu    = config.show_window_cpu,
 		window_memory = config.show_window_memory,
 	}
@@ -147,22 +151,26 @@ sort_by_cpu :: proc(samples: []Process_Sample) {
 }
 
 // ui_group_urgency ranks what is consuming the most of its budget over the
-// history window: the larger of the windowed CPU share and the footprint share.
-// A disabled memory budget leaves the CPU share. Ranks drive the panel's index
-// numbers and highlights, not the alerts.
-ui_group_urgency :: proc(cpu_avg: f64, memory_bytes: u64, config: Config) -> f64 {
+// history window: the largest of the windowed CPU share, footprint share, and
+// disk write share. Disabled budgets contribute zero. Ranks drive the panel's
+// index numbers and highlights, not the alerts.
+ui_group_urgency :: proc(cpu_avg: f64, memory_bytes: u64, config: Config, disk_write_bps: f64 = 0) -> f64 {
 	cpu_share := config.cpu_percent > 0 ? cpu_avg / config.cpu_percent : 0
 	memory_share: f64
 	if config.memory_mb > 0 {
 		memory_share = f64(memory_bytes) / (config.memory_mb * f64(1 << 20))
 	}
-	return max(cpu_share, memory_share)
+	disk_write_share: f64
+	if config.disk_write_mb_per_s > 0 {
+		disk_write_share = disk_write_bps / (config.disk_write_mb_per_s * f64(1 << 20))
+	}
+	return max(cpu_share, max(memory_share, disk_write_share))
 }
 
 // ui_process_urgency is the same measure for one process, from its current
 // values because history is kept per group.
 ui_process_urgency :: proc(sample: Process_Sample, config: Config) -> f64 {
-	return ui_group_urgency(sample.cpu_fraction * 100, sample.memory_bytes, config)
+	return ui_group_urgency(sample.cpu_fraction * 100, sample.memory_bytes, config, sample.disk_write_bps)
 }
 
 Ui_Metric_Entry :: struct {
@@ -192,9 +200,10 @@ ui_rank_metric_entries :: proc(entries: []Ui_Metric_Entry, min_value: f64, stamp
 }
 
 Ranked_Group :: struct {
-	group:   Group_Sample,
-	cpu_avg: f64,
-	urgency: f64,
+	group:          Group_Sample,
+	cpu_avg:        f64,
+	disk_write_avg: f64,
+	urgency:        f64,
 }
 
 Ranked_Process :: struct {
@@ -304,11 +313,12 @@ ui_display_contains :: proc(pids: []i32, pid: i32) -> bool {
 }
 
 // ui_process_eligible is whether a process earns a row on its own, by the
-// instant CPU or the footprint floor.
+// instant CPU, footprint, or disk write floor.
 ui_process_eligible :: proc(sample: Process_Sample, config: Config) -> bool {
 	cpu_active := sample.cpu_fraction * 100 >= UI_PROCESS_MIN_PERCENT
 	memory_active := sample.memory_bytes >= u64(UI_PROCESS_MEMORY_MIN_MB) * (1 << 20)
-	return cpu_active || memory_active
+	disk_write_active := sample.disk_write_bps >= f64(UI_PROCESS_DISK_WRITE_MIN_KBS) * 1024
+	return cpu_active || memory_active || disk_write_active
 }
 
 // ui_build_rows renders the panel contents: a header, then each top group with
@@ -362,14 +372,18 @@ ui_build_rows :: proc(
 	defer delete(ranked)
 	for group in groups {
 		cpu_avg := group.cpu_percent
+		disk_write_avg := group.disk_write_bps
 		if trend_index, found := trend_by_name[group.name]; found {
 			cpu_avg = trends[trend_index].cpu_avg
+			disk_write_avg = trends[trend_index].disk_write_avg
 		}
 		cpu_rank_value := max(cpu_avg, group.cpu_percent) if live else cpu_avg
+		disk_write_rank_value := max(disk_write_avg, group.disk_write_bps) if live else disk_write_avg
 		append(&ranked, Ranked_Group{
-			group   = group,
-			cpu_avg = cpu_avg,
-			urgency = ui_group_urgency(cpu_rank_value, group.memory_bytes, options.config),
+			group          = group,
+			cpu_avg        = cpu_avg,
+			disk_write_avg = disk_write_avg,
+			urgency        = ui_group_urgency(cpu_rank_value, group.memory_bytes, options.config, disk_write_rank_value),
 		})
 	}
 	slice.sort_by(ranked[:], proc(a, b: Ranked_Group) -> bool {
@@ -384,20 +398,24 @@ ui_build_rows :: proc(
 	group_cpu_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
 	group_gpu_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
 	group_mem_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
+	group_dw_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
 	group_wcpu_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
 	group_wmem_metrics := make([dynamic]Ui_Metric_Entry, 0, UI_GROUP_LIMIT, context.temp_allocator)
 	proc_cpu_metrics := make([dynamic]Ui_Metric_Entry, 0, 32, context.temp_allocator)
 	proc_gpu_metrics := make([dynamic]Ui_Metric_Entry, 0, 32, context.temp_allocator)
 	proc_mem_metrics := make([dynamic]Ui_Metric_Entry, 0, 32, context.temp_allocator)
+	proc_dw_metrics := make([dynamic]Ui_Metric_Entry, 0, 32, context.temp_allocator)
 	defer {
 		delete(group_cpu_metrics)
 		delete(group_gpu_metrics)
 		delete(group_mem_metrics)
+		delete(group_dw_metrics)
 		delete(group_wcpu_metrics)
 		delete(group_wmem_metrics)
 		delete(proc_cpu_metrics)
 		delete(proc_gpu_metrics)
 		delete(proc_mem_metrics)
+		delete(proc_dw_metrics)
 	}
 
 	// In Stable order, keep already-shown active groups before admitting new
@@ -416,7 +434,8 @@ ui_build_rows :: proc(
 			// out of the list (and resize the panel) every tick.
 			cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
 			memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
-			if !cpu_active && !memory_active {
+			disk_write_active := entry.disk_write_avg >= f64(UI_GROUP_DISK_WRITE_MIN_KBS) * 1024
+			if !cpu_active && !memory_active && !disk_write_active {
 				continue
 			}
 			if options.display != nil && group.name in options.display.groups {
@@ -434,9 +453,11 @@ ui_build_rows :: proc(
 		}
 		group := entry.group
 		cpu_check := max(entry.cpu_avg, group.cpu_percent) if live else entry.cpu_avg
+		disk_write_check := max(entry.disk_write_avg, group.disk_write_bps) if live else entry.disk_write_avg
 		cpu_active := cpu_check >= UI_GROUP_MIN_PERCENT
 		memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
-		if !cpu_active && !memory_active {
+		disk_write_active := disk_write_check >= f64(UI_GROUP_DISK_WRITE_MIN_KBS) * 1024
+		if !cpu_active && !memory_active && !disk_write_active {
 			continue
 		}
 		group_chosen[idx] = true
@@ -486,6 +507,10 @@ ui_build_rows :: proc(
 		if stats.memory {
 			row.memory = format_bytes(group.memory_bytes, allocator)
 			append(&group_mem_metrics, Ui_Metric_Entry{group_row_index, f64(group.memory_bytes)})
+		}
+		if stats.disk_write {
+			row.disk_write = format_bytes_rate(group.disk_write_bps, allocator)
+			append(&group_dw_metrics, Ui_Metric_Entry{group_row_index, group.disk_write_bps})
 		}
 		if trend_index, found := trend_by_name[group.name]; found {
 			trend := trends[trend_index]
@@ -622,6 +647,10 @@ ui_build_rows :: proc(
 				process_row.memory = format_bytes(member.memory_bytes, allocator)
 				append(&proc_mem_metrics, Ui_Metric_Entry{proc_row_index, f64(member.memory_bytes)})
 			}
+			if stats.disk_write {
+				process_row.disk_write = format_bytes_rate(member.disk_write_bps, allocator)
+				append(&proc_dw_metrics, Ui_Metric_Entry{proc_row_index, member.disk_write_bps})
+			}
 			append(&rows, process_row)
 		}
 		eligible_shown := 0
@@ -657,18 +686,21 @@ ui_build_rows :: proc(
 	stamp_cpu :: proc(i, r: int, rs: []Ui_Row) { rs[i].cpu_rank = r }
 	stamp_gpu :: proc(i, r: int, rs: []Ui_Row) { rs[i].gpu_rank = r }
 	stamp_mem :: proc(i, r: int, rs: []Ui_Row) { rs[i].memory_rank = r }
+	stamp_dw :: proc(i, r: int, rs: []Ui_Row) { rs[i].disk_write_rank = r }
 	stamp_wcpu :: proc(i, r: int, rs: []Ui_Row) { rs[i].window_cpu_rank = r }
 	stamp_wmem :: proc(i, r: int, rs: []Ui_Row) { rs[i].window_memory_rank = r }
 
 	ui_rank_metric_entries(group_cpu_metrics[:], 0.05, stamp_cpu, rows[:])
 	ui_rank_metric_entries(group_gpu_metrics[:], 0.05, stamp_gpu, rows[:])
 	ui_rank_metric_entries(group_mem_metrics[:], 1.0, stamp_mem, rows[:])
+	ui_rank_metric_entries(group_dw_metrics[:], 1024.0, stamp_dw, rows[:])
 	ui_rank_metric_entries(group_wcpu_metrics[:], 0.05, stamp_wcpu, rows[:])
 	ui_rank_metric_entries(group_wmem_metrics[:], 1.0, stamp_wmem, rows[:])
 
 	ui_rank_metric_entries(proc_cpu_metrics[:], 0.05, stamp_cpu, rows[:])
 	ui_rank_metric_entries(proc_gpu_metrics[:], 0.05, stamp_gpu, rows[:])
 	ui_rank_metric_entries(proc_mem_metrics[:], 1.0, stamp_mem, rows[:])
+	ui_rank_metric_entries(proc_dw_metrics[:], 1024.0, stamp_dw, rows[:])
 
 	if group_count == 0 {
 		append(&rows, Ui_Row{kind = .Note, name = fmt.aprintf("All quiet", allocator = allocator)})
@@ -945,14 +977,18 @@ ui_groups_text :: proc(
 	ranked := make([dynamic]Ranked_Group, 0, len(groups), context.temp_allocator)
 	for group in groups {
 		cpu_avg := group.cpu_percent
+		disk_write_avg := group.disk_write_bps
 		if trend, found := trend_by_name[group.name]; found {
 			cpu_avg = trend.cpu_avg
+			disk_write_avg = trend.disk_write_avg
 		}
 		cpu_rank_value := max(cpu_avg, group.cpu_percent) if live else cpu_avg
+		disk_write_rank_value := max(disk_write_avg, group.disk_write_bps) if live else disk_write_avg
 		append(&ranked, Ranked_Group{
-			group   = group,
-			cpu_avg = cpu_avg,
-			urgency = ui_group_urgency(cpu_rank_value, group.memory_bytes, config),
+			group          = group,
+			cpu_avg        = cpu_avg,
+			disk_write_avg = disk_write_avg,
+			urgency        = ui_group_urgency(cpu_rank_value, group.memory_bytes, config, disk_write_rank_value),
 		})
 	}
 	slice.sort_by(ranked[:], proc(a, b: Ranked_Group) -> bool {
@@ -968,7 +1004,8 @@ ui_groups_text :: proc(
 		group := entry.group
 		cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
 		memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
-		if !cpu_active && !memory_active {
+		disk_write_active := entry.disk_write_avg >= f64(UI_GROUP_DISK_WRITE_MIN_KBS) * 1024
+		if !cpu_active && !memory_active && !disk_write_active {
 			continue
 		}
 		if shown >= UI_GROUP_LIMIT {
@@ -977,22 +1014,25 @@ ui_groups_text :: proc(
 		shown += 1
 		fmt.sbprintf(
 			&builder,
-			"%d. %s x%d: cpu %s, gpu %s, memory %s",
+			"%d. %s x%d: cpu %s, gpu %s, memory %s, disk write %s",
 			shown,
 			group.name,
 			group.count,
 			percent_text(group.cpu_percent, context.temp_allocator),
 			percent_text(ui_group_gpu(group, by_pid) * 100, context.temp_allocator),
 			format_bytes(group.memory_bytes),
+			format_bytes_rate(group.disk_write_bps),
 		)
 		if trend, found := trend_by_name[group.name]; found {
 			fmt.sbprintf(
 				&builder,
-				"; window: cpu avg %s, cpu peak %s, memory peak %s, memory change %s",
+				"; window: cpu avg %s, cpu peak %s, memory peak %s, memory change %s, disk write avg %s, disk write peak %s",
 				percent_text(trend.cpu_avg, context.temp_allocator),
 				percent_text(trend.cpu_peak, context.temp_allocator),
 				format_bytes(trend.memory_peak),
 				format_bytes_delta(trend.memory_growth),
+				format_bytes_rate(trend.disk_write_avg),
+				format_bytes_rate(trend.disk_write_peak),
 			)
 		}
 		strings.write_byte(&builder, '\n')
@@ -1012,12 +1052,13 @@ ui_groups_text :: proc(
 		for member in members[:min(len(members), DIAGNOSTICS_PROCESSES_PER_GROUP)] {
 			fmt.sbprintf(
 				&builder,
-				"    pid %d%s: cpu %s, gpu %s, memory %s\n",
+				"    pid %d%s: cpu %s, gpu %s, memory %s, disk write %s\n",
 				member.pid,
 				member.detail == "" ? "" : fmt.tprintf(" (%s)", member.detail),
 				percent_text(member.cpu_fraction * 100, context.temp_allocator),
 				percent_text(member.gpu_fraction * 100, context.temp_allocator),
 				format_bytes(member.memory_bytes),
+				format_bytes_rate(member.disk_write_bps),
 			)
 		}
 		if len(members) > DIAGNOSTICS_PROCESSES_PER_GROUP {
@@ -1038,11 +1079,12 @@ ui_group_gpu :: proc(group: Group_Sample, by_pid: map[i32]Process_Sample) -> f64
 }
 
 Event_Summary :: struct {
-	count:        int,
-	first, last:  string,
-	processes:    int,
-	cpu_percent:  f64,
-	memory_bytes: f64,
+	count:          int,
+	first, last:    string,
+	processes:      int,
+	cpu_percent:    f64,
+	memory_bytes:   f64,
+	disk_write_bps: f64,
 }
 
 // ui_events_text condenses the event log: repeated alerts collapse to one line
@@ -1084,9 +1126,11 @@ ui_events_text :: proc(path: string, builder: ^strings.Builder) {
 		processes, _ := object["processes"].(json.Float)
 		cpu, _ := object["cpu_percent"].(json.Float)
 		memory, _ := object["memory_bytes"].(json.Float)
+		disk_write, _ := object["disk_write_bps"].(json.Float)
 		summary.processes = int(processes)
 		summary.cpu_percent = cpu
 		summary.memory_bytes = memory
+		summary.disk_write_bps = disk_write
 		summaries[key] = summary
 	}
 
@@ -1098,7 +1142,7 @@ ui_events_text :: proc(path: string, builder: ^strings.Builder) {
 		summary := summaries[key]
 		fmt.sbprintf(
 			builder,
-			"%s: %d alerts, %s to %s; latest %d processes, cpu %s, memory %s\n",
+			"%s: %d alerts, %s to %s; latest %d processes, cpu %s, memory %s, disk write %s\n",
 			key,
 			summary.count,
 			summary.first,
@@ -1106,6 +1150,7 @@ ui_events_text :: proc(path: string, builder: ^strings.Builder) {
 			summary.processes,
 			percent_text(summary.cpu_percent, context.temp_allocator),
 			format_bytes(u64(summary.memory_bytes)),
+			format_bytes_rate(summary.disk_write_bps),
 		)
 	}
 	strings.write_string(builder, "\nother recent events (JSONL):\n")
@@ -1130,11 +1175,12 @@ ui_diagnostics_text :: proc(snapshot: ^Ui_Snapshot, allocator := context.temp_al
 	)
 	fmt.sbprintf(
 		&builder,
-		"settings: interval %.0fs, window %.0fs, cpu budget %.0f%% of one core, memory budget %.0f MB per group, sustained %.0fs, cooldown %.0fs\n",
+		"settings: interval %.0fs, window %.0fs, cpu budget %.0f%% of one core, memory budget %.0f MB per group, disk write budget %.0f MB/s per group, sustained %.0fs, cooldown %.0fs\n",
 		config.interval_seconds,
 		config.window_seconds,
 		config.cpu_percent,
 		config.memory_mb,
+		config.disk_write_mb_per_s,
 		config.sustained_seconds,
 		config.cooldown_seconds,
 	)
@@ -1374,6 +1420,9 @@ ui_snapshot_destroy :: proc(snapshot: ^Ui_Snapshot) {
 		}
 		if row.memory != "" {
 			delete(row.memory, snapshot.allocator)
+		}
+		if row.disk_write != "" {
+			delete(row.disk_write, snapshot.allocator)
 		}
 		if row.window_cpu != "" {
 			delete(row.window_cpu, snapshot.allocator)

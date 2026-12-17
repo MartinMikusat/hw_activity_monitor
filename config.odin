@@ -27,23 +27,25 @@ Row_Order :: enum {
 }
 
 Config :: struct {
-	interval_seconds:  f64,
-	window_seconds:    f64,
-	cpu_percent:       f64,
-	memory_mb:         f64,
-	sustained_seconds: f64,
-	cooldown_seconds:  f64,
-	safelist:          []string,
-	show_cpu:          bool,
-	show_gpu:          bool,
-	show_memory:       bool,
-	show_window_cpu:   bool,
-	show_window_memory: bool,
-	auto_update:       bool,
-	launch_at_login:   bool,
-	theme:             Theme,
-	row_order:         Row_Order,
-	font_size:         f64,
+	interval_seconds:    f64,
+	window_seconds:      f64,
+	cpu_percent:         f64,
+	memory_mb:           f64,
+	disk_write_mb_per_s: f64,
+	sustained_seconds:   f64,
+	cooldown_seconds:    f64,
+	safelist:            []string,
+	show_cpu:            bool,
+	show_gpu:            bool,
+	show_memory:         bool,
+	show_disk_write:     bool,
+	show_window_cpu:     bool,
+	show_window_memory:  bool,
+	auto_update:         bool,
+	launch_at_login:     bool,
+	theme:               Theme,
+	row_order:           Row_Order,
+	font_size:           f64,
 }
 
 // Defaults are tuned for a single-core runaway like a forgotten demo window at
@@ -81,23 +83,25 @@ FONT_SIZE_STEP :: 1.0
 
 config_defaults :: proc() -> Config {
 	return {
-		interval_seconds  = 5,
-		window_seconds    = 600,
-		cpu_percent       = 60,
-		memory_mb         = 4096,
-		sustained_seconds = 300,
-		cooldown_seconds  = 1800,
-		safelist          = DEFAULT_SAFELIST[:],
-		show_cpu          = true,
-		show_gpu          = true,
-		show_memory       = true,
-		show_window_cpu   = true,
-		show_window_memory = true,
-		auto_update       = true,
-		launch_at_login   = true,
-		theme             = .System,
-		row_order         = .Live,
-		font_size         = FONT_SIZE_DEFAULT,
+		interval_seconds    = 5,
+		window_seconds      = 600,
+		cpu_percent         = 60,
+		memory_mb           = 4096,
+		disk_write_mb_per_s = 50,
+		sustained_seconds   = 300,
+		cooldown_seconds    = 1800,
+		safelist            = DEFAULT_SAFELIST[:],
+		show_cpu            = true,
+		show_gpu            = true,
+		show_memory         = true,
+		show_disk_write     = true,
+		show_window_cpu     = true,
+		show_window_memory  = true,
+		auto_update         = true,
+		launch_at_login     = true,
+		theme               = .System,
+		row_order           = .Live,
+		font_size           = FONT_SIZE_DEFAULT,
 	}
 }
 
@@ -139,6 +143,11 @@ config_validate :: proc(config: ^Config) {
 		config.memory_mb = 0 // zero disables memory alerts
 	} else {
 		config.memory_mb = clamp(config.memory_mb, 64, 1048576)
+	}
+	if config.disk_write_mb_per_s <= 0 {
+		config.disk_write_mb_per_s = 0 // zero disables disk write alerts
+	} else {
+		config.disk_write_mb_per_s = clamp(config.disk_write_mb_per_s, 1, 100000)
 	}
 	config.sustained_seconds = clamp(config.sustained_seconds, 10, 86400)
 	config.cooldown_seconds = clamp(config.cooldown_seconds, 0, 86400)

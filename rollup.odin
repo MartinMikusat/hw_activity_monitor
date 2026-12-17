@@ -24,15 +24,18 @@ ROLLUP_CHART_POINTS :: 32
 ROLLUP_GROUP_LIMIT :: 25
 ROLLUP_MIN_CPU_PERCENT :: 0.1
 ROLLUP_MIN_MEMORY_BYTES :: u64(32 * (1 << 20))
+ROLLUP_MIN_DISK_WRITE_BPS :: f64(100 * 1024)
 
 Rollup_Bucket :: struct {
-	minute:      i64, // Unix timestamp aligned to 60s boundary (floor)
-	samples:     u32,
-	cpu_sum:     f64,
-	cpu_peak:    f64,
-	cpu_seconds: f64, // integrated CPU core-seconds in this minute
-	mem_sum:     f64,
-	mem_peak:    u64,
+	minute:           i64, // Unix timestamp aligned to 60s boundary (floor)
+	samples:          u32,
+	cpu_sum:          f64,
+	cpu_peak:         f64,
+	cpu_seconds:      f64, // integrated CPU core-seconds in this minute
+	mem_sum:          f64,
+	mem_peak:         u64,
+	disk_write_bytes: u64, // integrated physical bytes written in this minute
+	disk_write_peak:  f64, // peak physical write rate (bytes/sec) in this minute
 }
 
 Rollup_Entry :: struct {
@@ -46,30 +49,34 @@ Rollup :: struct {
 }
 
 Ui_Rollup_Row :: struct {
-	rank:            int,
-	name:            string,
-	active:          bool,
-	active_count:    int,
-	status_text:     string,
-	cpu_time_text:   string,
-	cpu_avg_text:    string,
-	cpu_peak_text:   string,
-	mem_avg_text:    string,
-	mem_peak_text:   string,
-	cpu_time_rank:   int,
-	cpu_avg_rank:    int,
-	cpu_peak_rank:   int,
-	mem_avg_rank:    int,
-	mem_peak_rank:   int,
-	cpu_avg:         f64,
-	cpu_peak:        f64,
-	cpu_seconds:     f64,
-	mem_avg:         u64,
-	mem_peak:        u64,
-	active_minutes:  int,
-	last_seen_ago_s: i64,
-	spark:           []f32, // ROLLUP_CHART_POINTS time-aligned across [-8h, now]
-	spark_memory:    []f32, // ROLLUP_CHART_POINTS time-aligned across [-8h, now]
+	rank:             int,
+	name:             string,
+	active:           bool,
+	active_count:     int,
+	status_text:      string,
+	cpu_time_text:    string,
+	cpu_avg_text:     string,
+	cpu_peak_text:    string,
+	mem_avg_text:     string,
+	mem_peak_text:    string,
+	disk_write_text:  string,
+	cpu_time_rank:    int,
+	cpu_avg_rank:     int,
+	cpu_peak_rank:    int,
+	mem_avg_rank:     int,
+	mem_peak_rank:    int,
+	disk_write_rank:  int,
+	cpu_avg:          f64,
+	cpu_peak:         f64,
+	cpu_seconds:      f64,
+	mem_avg:          u64,
+	mem_peak:         u64,
+	disk_write_bytes: u64,
+	disk_write_peak:  f64,
+	active_minutes:   int,
+	last_seen_ago_s:  i64,
+	spark:            []f32, // ROLLUP_CHART_POINTS time-aligned across [-8h, now]
+	spark_memory:     []f32, // ROLLUP_CHART_POINTS time-aligned across [-8h, now]
 }
 
 rollup_destroy :: proc(r: ^Rollup) {
@@ -148,7 +155,7 @@ rollup_append :: proc(r: ^Rollup, groups: []Group_Sample, now_unix: i64, dt_seco
 		r.entries = make(map[string]^Rollup_Entry, 0, context.allocator)
 	}
 	for group in groups {
-		if group.cpu_percent < ROLLUP_MIN_CPU_PERCENT && group.memory_bytes < ROLLUP_MIN_MEMORY_BYTES {
+		if group.cpu_percent < ROLLUP_MIN_CPU_PERCENT && group.memory_bytes < ROLLUP_MIN_MEMORY_BYTES && group.disk_write_bps < ROLLUP_MIN_DISK_WRITE_BPS {
 			continue
 		}
 		entry, found := r.entries[group.name]
@@ -174,6 +181,10 @@ rollup_append :: proc(r: ^Rollup, groups: []Group_Sample, now_unix: i64, dt_seco
 		bucket.cpu_seconds += (group.cpu_percent / 100.0) * dt
 		bucket.mem_sum += f64(group.memory_bytes)
 		bucket.mem_peak = max(bucket.mem_peak, group.memory_bytes)
+		if group.disk_write_bps > 0 {
+			bucket.disk_write_bytes += u64(group.disk_write_bps * dt)
+			bucket.disk_write_peak = max(bucket.disk_write_peak, group.disk_write_bps)
+		}
 	}
 	cutoff := minute - i64(ROLLUP_MAX_BUCKETS - 1) * ROLLUP_BUCKET_SECONDS
 	rollup_prune(r, cutoff)
@@ -283,7 +294,7 @@ rollup_save :: proc(r: ^Rollup, path: string) -> bool {
 	for b in magic {
 		append(&buf, b)
 	}
-	rollup_append_u32le(&buf, 1)
+	rollup_append_u32le(&buf, 2)
 	rollup_append_u32le(&buf, u32(len(names)))
 	for name in names {
 		entry := r.entries[name]
@@ -300,6 +311,8 @@ rollup_save :: proc(r: ^Rollup, path: string) -> bool {
 			rollup_append_f64le(&buf, bucket.cpu_seconds)
 			rollup_append_f64le(&buf, bucket.mem_sum)
 			rollup_append_u64le(&buf, bucket.mem_peak)
+			rollup_append_u64le(&buf, bucket.disk_write_bytes)
+			rollup_append_f64le(&buf, bucket.disk_write_peak)
 		}
 	}
 	dir := filepath.dir(path)
@@ -348,9 +361,10 @@ rollup_load :: proc(r: ^Rollup, path: string, now_unix: i64) -> bool {
 		}
 	}
 	version, version_ok := rollup_read_u32le(data, 8)
-	if !version_ok || version != 1 {
+	if !version_ok || (version != 1 && version != 2) {
 		return false
 	}
+	bucket_bytes := 68 if version == 2 else 52
 	group_count_u32, count_ok := rollup_read_u32le(data, 12)
 	if !count_ok {
 		return false
@@ -380,7 +394,7 @@ rollup_load :: proc(r: ^Rollup, path: string, now_unix: i64) -> bool {
 		}
 		offset += 2
 		bucket_count := int(bucket_count_u16)
-		if offset + bucket_count * 52 > len(data) {
+		if offset + bucket_count * bucket_bytes > len(data) {
 			success = false
 			break
 		}
@@ -436,14 +450,34 @@ rollup_load :: proc(r: ^Rollup, path: string, now_unix: i64) -> bool {
 				break
 			}
 			offset += 8
+			disk_write_bytes_v: u64
+			disk_write_peak_v: f64
+			if version == 2 {
+				dw_bytes, dw_bytes_ok := rollup_read_u64le(data, offset)
+				if !dw_bytes_ok {
+					success = false
+					break
+				}
+				offset += 8
+				dw_peak, dw_peak_ok := rollup_read_f64le(data, offset)
+				if !dw_peak_ok {
+					success = false
+					break
+				}
+				offset += 8
+				disk_write_bytes_v = dw_bytes
+				disk_write_peak_v = dw_peak
+			}
 			append(&entry.buckets, Rollup_Bucket{
-				minute      = minute_v,
-				samples     = samples_v,
-				cpu_sum     = cpu_sum_v,
-				cpu_peak    = cpu_peak_v,
-				cpu_seconds = cpu_seconds_v,
-				mem_sum     = mem_sum_v,
-				mem_peak    = mem_peak_v,
+				minute           = minute_v,
+				samples          = samples_v,
+				cpu_sum          = cpu_sum_v,
+				cpu_peak         = cpu_peak_v,
+				cpu_seconds      = cpu_seconds_v,
+				mem_sum          = mem_sum_v,
+				mem_peak         = mem_peak_v,
+				disk_write_bytes = disk_write_bytes_v,
+				disk_write_peak  = disk_write_peak_v,
 			})
 		}
 		if !success {
@@ -523,18 +557,20 @@ format_duration_short :: proc(seconds: f64, allocator := context.temp_allocator)
 
 @(private="file")
 Rollup_Stat_Work :: struct {
-	entry:           ^Rollup_Entry,
-	urgency:         f64,
-	cpu_avg:         f64,
-	cpu_peak:        f64,
-	cpu_seconds:     f64,
-	mem_avg:         u64,
-	mem_peak:        u64,
-	active_minutes:  int,
-	last_minute:     i64,
-	active:          bool,
-	active_count:    int,
-	last_seen_ago_s: i64,
+	entry:            ^Rollup_Entry,
+	urgency:          f64,
+	cpu_avg:          f64,
+	cpu_peak:         f64,
+	cpu_seconds:      f64,
+	mem_avg:          u64,
+	mem_peak:         u64,
+	disk_write_bytes: u64,
+	disk_write_peak:  f64,
+	active_minutes:   int,
+	last_minute:      i64,
+	active:           bool,
+	active_count:     int,
+	last_seen_ago_s:  i64,
 }
 
 @(private="file")
@@ -602,6 +638,8 @@ rollup_build_rows :: proc(r: ^Rollup, live_groups: []Group_Sample, now_unix: i64
 			cpu_seconds_total: f64
 			mem_sum_total: f64
 			mem_peak: u64
+			disk_write_total: u64
+			disk_write_peak: f64
 			last_minute: i64
 			first_bucket := true
 			for bucket in entry.buckets {
@@ -611,6 +649,8 @@ rollup_build_rows :: proc(r: ^Rollup, live_groups: []Group_Sample, now_unix: i64
 				cpu_seconds_total += bucket.cpu_seconds
 				mem_sum_total += bucket.mem_sum
 				mem_peak = max(mem_peak, bucket.mem_peak)
+				disk_write_total += bucket.disk_write_bytes
+				disk_write_peak = max(disk_write_peak, bucket.disk_write_peak)
 				if first_bucket || bucket.minute > last_minute {
 					last_minute = bucket.minute
 					first_bucket = false
@@ -632,17 +672,19 @@ rollup_build_rows :: proc(r: ^Rollup, live_groups: []Group_Sample, now_unix: i64
 				last_seen_ago_s = max(i64(0), now_minute - last_minute)
 			}
 			append(&stats, Rollup_Stat_Work{
-				entry           = entry,
-				cpu_avg         = cpu_avg,
-				cpu_peak        = cpu_peak,
-				cpu_seconds     = cpu_seconds_total,
-				mem_avg         = mem_avg,
-				mem_peak        = mem_peak,
-				active_minutes  = len(entry.buckets),
-				last_minute     = last_minute,
-				active          = is_live,
-				active_count    = active_count,
-				last_seen_ago_s = last_seen_ago_s,
+				entry            = entry,
+				cpu_avg          = cpu_avg,
+				cpu_peak         = cpu_peak,
+				cpu_seconds      = cpu_seconds_total,
+				mem_avg          = mem_avg,
+				mem_peak         = mem_peak,
+				disk_write_bytes = disk_write_total,
+				disk_write_peak  = disk_write_peak,
+				active_minutes   = len(entry.buckets),
+				last_minute      = last_minute,
+				active           = is_live,
+				active_count     = active_count,
+				last_seen_ago_s  = last_seen_ago_s,
 			})
 		}
 	}
@@ -660,7 +702,12 @@ rollup_build_rows :: proc(r: ^Rollup, live_groups: []Group_Sample, now_unix: i64
 		if config.memory_mb > 0 {
 			mem_share = f64(stat.mem_peak) / (config.memory_mb * f64(1 << 20))
 		}
-		stat.urgency = max(cpu_share, mem_share)
+		disk_write_share: f64
+		if config.disk_write_mb_per_s > 0 {
+			effective_write_bps := f64(stat.disk_write_bytes) / f64(span_seconds)
+			disk_write_share = effective_write_bps / (config.disk_write_mb_per_s * f64(1 << 20))
+		}
+		stat.urgency = max(cpu_share, max(mem_share, disk_write_share))
 	}
 	slice.sort_by(stats[:], proc(a, b: Rollup_Stat_Work) -> bool {
 		if a.urgency != b.urgency {
@@ -708,25 +755,28 @@ rollup_build_rows :: proc(r: ^Rollup, live_groups: []Group_Sample, now_unix: i64
 			spark_memory[bin] = max(spark_memory[bin], f32(bucket.mem_peak))
 		}
 		append(&rows_dyn, Ui_Rollup_Row{
-			rank           = idx + 1,
-			name           = strings.clone(entry.name, allocator),
-			active         = stat.active,
-			active_count   = stat.active_count,
-			status_text    = status_text,
-			cpu_time_text  = format_duration_short(stat.cpu_seconds, allocator),
-			cpu_avg_text   = percent_text(stat.cpu_avg, allocator),
-			cpu_peak_text  = percent_text(stat.cpu_peak, allocator),
-			mem_avg_text   = format_bytes(stat.mem_avg, allocator),
-			mem_peak_text  = format_bytes(stat.mem_peak, allocator),
-			cpu_avg        = stat.cpu_avg,
-			cpu_peak       = stat.cpu_peak,
-			cpu_seconds    = stat.cpu_seconds,
-			mem_avg        = stat.mem_avg,
-			mem_peak       = stat.mem_peak,
-			active_minutes = stat.active_minutes,
-			last_seen_ago_s = stat.last_seen_ago_s,
-			spark          = spark,
-			spark_memory   = spark_memory,
+			rank             = idx + 1,
+			name             = strings.clone(entry.name, allocator),
+			active           = stat.active,
+			active_count     = stat.active_count,
+			status_text      = status_text,
+			cpu_time_text    = format_duration_short(stat.cpu_seconds, allocator),
+			cpu_avg_text     = percent_text(stat.cpu_avg, allocator),
+			cpu_peak_text    = percent_text(stat.cpu_peak, allocator),
+			mem_avg_text     = format_bytes(stat.mem_avg, allocator),
+			mem_peak_text    = format_bytes(stat.mem_peak, allocator),
+			disk_write_text  = format_bytes(stat.disk_write_bytes, allocator),
+			cpu_avg          = stat.cpu_avg,
+			cpu_peak         = stat.cpu_peak,
+			cpu_seconds      = stat.cpu_seconds,
+			mem_avg          = stat.mem_avg,
+			mem_peak         = stat.mem_peak,
+			disk_write_bytes = stat.disk_write_bytes,
+			disk_write_peak  = stat.disk_write_peak,
+			active_minutes   = stat.active_minutes,
+			last_seen_ago_s  = stat.last_seen_ago_s,
+			spark            = spark,
+			spark_memory     = spark_memory,
 		})
 	}
 	rows = rows_dyn[:]
@@ -773,6 +823,14 @@ rollup_build_rows :: proc(r: ^Rollup, live_groups: []Group_Sample, now_unix: i64
 			rows[i].mem_peak_rank = mem_peak_ranks[i]
 		}
 		delete(mem_peak_ranks, context.temp_allocator)
+		for row, i in rows {
+			values[i] = f64(row.disk_write_bytes)
+		}
+		disk_write_ranks := rollup_column_ranks(values)
+		for i := 0; i < len(rows); i += 1 {
+			rows[i].disk_write_rank = disk_write_ranks[i]
+		}
+		delete(disk_write_ranks, context.temp_allocator)
 	}
 	if len(stats) == 0 {
 		header = strings.clone("8h Overview · no history yet", allocator)
@@ -783,7 +841,7 @@ rollup_build_rows :: proc(r: ^Rollup, live_groups: []Group_Sample, now_unix: i64
 	strings.write_string(&builder, header)
 	strings.write_string(&builder, "\n")
 	for row in rows {
-		fmt.sbprintf(&builder, "%d. %s - %s; CPU time %s; CPU avg %s; CPU peak %s; memory avg %s; memory peak %s\n", row.rank, row.name, row.status_text, row.cpu_time_text, row.cpu_avg_text, row.cpu_peak_text, row.mem_avg_text, row.mem_peak_text)
+		fmt.sbprintf(&builder, "%d. %s - %s; CPU time %s; CPU avg %s; CPU peak %s; memory avg %s; memory peak %s; disk written %s\n", row.rank, row.name, row.status_text, row.cpu_time_text, row.cpu_avg_text, row.cpu_peak_text, row.mem_avg_text, row.mem_peak_text, row.disk_write_text)
 	}
 	text = strings.to_string(builder)
 	return
@@ -811,6 +869,9 @@ rollup_rows_destroy :: proc(rows: []Ui_Rollup_Row, allocator: runtime.Allocator)
 		}
 		if row.mem_peak_text != "" {
 			delete(row.mem_peak_text, allocator)
+		}
+		if row.disk_write_text != "" {
+			delete(row.disk_write_text, allocator)
 		}
 		if row.spark != nil {
 			delete(row.spark, allocator)

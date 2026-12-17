@@ -3,6 +3,7 @@
 
 package activity_monitor
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -374,4 +375,67 @@ test_rollup_build_rows_empty_and_path :: proc(t: ^testing.T) {
 	path := rollup_path(context.temp_allocator)
 	testing.expect(t, strings.contains(path, "Library/Application Support/hw_activity_monitor/history_8h.bin"), "rollup path matches config style")
 	testing.expect(t, strings.contains(path, "history_8h.bin"), "rollup path names the file")
+}
+
+@(test)
+test_rollup_disk_writes_roundtrip_and_v1_compat :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	base := rollup_test_base()
+	rollup: Rollup
+	defer rollup_destroy(&rollup)
+
+	// Disk-write-only group (0% CPU, 1 MB RAM) is recorded because it exceeds ROLLUP_MIN_DISK_WRITE_BPS.
+	writer := []Group_Sample{{name = "dumper", count = 1, cpu_percent = 0, memory_bytes = 1 << 20, disk_write_bps = 10 * f64(1 << 20)}}
+	rollup_append(&rollup, writer, base, 5.0)
+	rollup_append(&rollup, writer, base + 5, 5.0)
+
+	entry := rollup.entries["dumper"]
+	testing.expect(t, entry != nil, "disk-write-only group should be recorded")
+	testing.expect_value(t, len(entry.buckets), 1)
+	testing.expect_value(t, entry.buckets[0].disk_write_bytes, u64(100 * (1 << 20)))
+	testing.expect_value(t, entry.buckets[0].disk_write_peak, 10 * f64(1 << 20))
+
+	// Save v2 and load back.
+	tmp_path := fmt.tprintf("/tmp/hw_activity_monitor_rollup_v2_%d.bin", base)
+	defer _ = os.remove(tmp_path)
+	testing.expect(t, rollup_save(&rollup, tmp_path), "rollup_save v2 must succeed")
+
+	loaded: Rollup
+	defer rollup_destroy(&loaded)
+	testing.expect(t, rollup_load(&loaded, tmp_path, base + 10), "rollup_load v2 must succeed")
+	loaded_entry := loaded.entries["dumper"]
+	testing.expect(t, loaded_entry != nil, "loaded v2 entry must exist")
+	testing.expect_value(t, loaded_entry.buckets[0].disk_write_bytes, u64(100 * (1 << 20)))
+	testing.expect_value(t, loaded_entry.buckets[0].disk_write_peak, 10 * f64(1 << 20))
+
+	rows, _, text := rollup_build_rows(&loaded, writer, base + 10, config_defaults(), context.temp_allocator)
+	defer rollup_rows_destroy(rows, context.temp_allocator)
+	testing.expect_value(t, len(rows), 1)
+	testing.expect_value(t, rows[0].disk_write_text, "100.0 MB")
+	testing.expect_value(t, rows[0].disk_write_rank, 1)
+	testing.expect(t, strings.contains(text, "disk written 100.0 MB"), "rollup text must include disk written")
+
+	// Craft a minimal v1 file (52-byte bucket) and verify backwards-compatible load.
+	v1_path := fmt.tprintf("/tmp/hw_activity_monitor_rollup_v1_%d.bin", base)
+	defer _ = os.remove(v1_path)
+	v1 := make([dynamic]u8, 0, 128, context.temp_allocator)
+	magic := [8]u8{'H', 'W', 'A', 'M', '8', 'H', 0, 1}
+	for b in magic { append(&v1, b) }
+	// version = 1, group_count = 1
+	append(&v1, 1, 0, 0, 0, 1, 0, 0, 0)
+	// name_len = 3, "app", bucket_count = 1
+	append(&v1, 3, 0, 'a', 'p', 'p', 1, 0)
+	// 52-byte bucket: minute (base), samples (1), cpu_sum (0), cpu_peak (0), cpu_seconds (0), mem_sum (0), mem_peak (0)
+	m_u := transmute(u64)base
+	for shift in 0 ..< 8 { append(&v1, u8(m_u >> uint(shift * 8))) }
+	append(&v1, 1, 0, 0, 0)
+	for _ in 0 ..< 40 { append(&v1, 0) }
+	testing.expect(t, os.write_entire_file(v1_path, v1[:]) == nil, "write v1 fixture")
+
+	loaded_v1: Rollup
+	defer rollup_destroy(&loaded_v1)
+	testing.expect(t, rollup_load(&loaded_v1, v1_path, base + 10), "rollup_load must accept v1 files")
+	v1_entry := loaded_v1.entries["app"]
+	testing.expect(t, v1_entry != nil, "v1 entry must load")
+	testing.expect_value(t, v1_entry.buckets[0].disk_write_bytes, u64(0))
 }

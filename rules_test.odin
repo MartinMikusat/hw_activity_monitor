@@ -217,6 +217,48 @@ test_alert_text_names_the_condition :: proc(t: ^testing.T) {
 		alert_description(memory_alert),
 		"hw_clay — 2 processes at 3.00 GB memory for 5 min (pids 11, 12)",
 	)
+
+	disk_alert := cpu_alert
+	disk_alert.kind = .Disk_Write
+	disk_alert.disk_write_bps = 64 * f64(1 << 20)
+	testing.expect_value(t, alert_title(disk_alert), "Runaway disk writes")
+	testing.expect_value(
+		t,
+		alert_description(disk_alert),
+		"hw_clay — 2 processes writing 64.0 MB/s for 5 min (pids 11, 12)",
+	)
 	testing.expect_value(t, alert_kind_text(.CPU), "cpu")
 	testing.expect_value(t, alert_kind_text(.Memory), "memory")
+	testing.expect_value(t, alert_kind_text(.Disk_Write), "disk_write")
+}
+
+@(test)
+test_disk_write_alert_sustained_and_independent :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tracker: Tracker
+	defer tracker_destroy(&tracker)
+	policy := test_policy()
+	policy.disk_write_bps = 50 * f64(1 << 20)
+
+	// Quiet CPU and memory, heavy disk writes.
+	writer := []Group_Sample{{name = "dumper", count = 1, cpu_percent = 5, memory_bytes = 256 << 20, disk_write_bps = 80 * f64(1 << 20)}}
+	testing.expect_value(t, len(tracker_evaluate(&tracker, writer, tick_at(0), policy)), 0)
+	alerts := tracker_evaluate(&tracker, writer, tick_at(300), policy)
+	testing.expect_value(t, len(alerts), 1)
+	testing.expect_value(t, alerts[0].kind, Alert_Kind.Disk_Write)
+	testing.expect_value(t, alerts[0].disk_write_bps, 80 * f64(1 << 20))
+
+	// Cooldown suppresses immediate re-alert.
+	testing.expect_value(t, len(tracker_evaluate(&tracker, writer, tick_at(600), policy)), 0)
+
+	// Dropping below budget resets the disk-write episode without touching CPU.
+	quiet := []Group_Sample{{name = "dumper", count = 1, cpu_percent = 5, disk_write_bps = 10 * f64(1 << 20)}}
+	testing.expect_value(t, len(tracker_evaluate(&tracker, quiet, tick_at(610), policy)), 0)
+	testing.expect_value(t, len(tracker_evaluate(&tracker, writer, tick_at(620), policy)), 0)
+	testing.expect_value(t, len(tracker_evaluate(&tracker, writer, tick_at(920), policy)), 1)
+
+	// Zero budget disables disk write alerts.
+	disabled := policy
+	disabled.disk_write_bps = 0
+	testing.expect_value(t, len(tracker_evaluate(&tracker, writer, tick_at(4000), disabled)), 0)
 }

@@ -39,11 +39,12 @@ monitor: Monitor_State
 // policy_from_config maps the user config onto the rule engine's policy.
 policy_from_config :: proc(config: Config) -> Policy {
 	return {
-		cpu_percent  = config.cpu_percent,
-		memory_bytes = u64(config.memory_mb * f64(1 << 20)),
-		sustained    = time.Duration(config.sustained_seconds * f64(time.Second)),
-		cooldown     = time.Duration(config.cooldown_seconds * f64(time.Second)),
-		safelist     = config.safelist,
+		cpu_percent    = config.cpu_percent,
+		memory_bytes   = u64(config.memory_mb * f64(1 << 20)),
+		disk_write_bps = config.disk_write_mb_per_s * f64(1 << 20),
+		sustained      = time.Duration(config.sustained_seconds * f64(time.Second)),
+		cooldown       = time.Duration(config.cooldown_seconds * f64(time.Second)),
+		safelist       = config.safelist,
 	}
 }
 
@@ -70,12 +71,13 @@ monitor_apply_pending_config :: proc() {
 	monitor.history.window = time.Duration(monitor.pending.window_seconds * f64(time.Second))
 	monitor.has_pending = false
 	log_event(monitor.log, "settings_saved", fmt.tprintf(
-		"\"window_seconds\":%.0f,\"interval_seconds\":%.0f,\"show_cpu\":%v,\"show_gpu\":%v,\"show_memory\":%v,\"show_window_cpu\":%v,\"show_window_memory\":%v,\"font_size\":%.0f",
+		"\"window_seconds\":%.0f,\"interval_seconds\":%.0f,\"show_cpu\":%v,\"show_gpu\":%v,\"show_memory\":%v,\"show_disk_write\":%v,\"show_window_cpu\":%v,\"show_window_memory\":%v,\"font_size\":%.0f",
 		monitor.config.window_seconds,
 		monitor.config.interval_seconds,
 		monitor.config.show_cpu,
 		monitor.config.show_gpu,
 		monitor.config.show_memory,
+		monitor.config.show_disk_write,
 		monitor.config.show_window_cpu,
 		monitor.config.show_window_memory,
 		monitor.config.font_size,
@@ -181,22 +183,24 @@ run_once :: proc(config: Config) {
 	samples := sampler_scan(&sampler)
 	groups := group_samples(samples)
 	fmt.printf(
-		"%d processes, %d names (CPU budget %.0f%%, memory budget %.0f MB):\n",
+		"%d processes, %d names (CPU budget %.0f%%, memory budget %.0f MB, disk write budget %.0f MB/s):\n",
 		len(samples),
 		len(groups),
 		config.cpu_percent,
 		config.memory_mb,
+		config.disk_write_mb_per_s,
 	)
 	for group, index in groups {
 		if index >= 15 {
 			break
 		}
 		fmt.printf(
-			"  %s\t%d proc\t%.1f%%\t%s\n",
+			"  %s\t%d proc\t%.1f%%\t%s\t%s\n",
 			group.name,
 			group.count,
 			group.cpu_percent,
 			format_bytes(group.memory_bytes),
+			format_bytes_rate(group.disk_write_bps),
 		)
 	}
 	free_all(context.temp_allocator)
@@ -218,11 +222,12 @@ run_app :: proc(config: Config) {
 	login_item_register(config.launch_at_login)
 
 	log_event(monitor.log, "started", fmt.tprintf(
-		"\"pid\":%d,\"interval_seconds\":%.0f,\"cpu_percent\":%.0f,\"memory_mb\":%.0f,\"sustained_seconds\":%.0f,\"cooldown_seconds\":%.0f,\"notifications\":%s",
+		"\"pid\":%d,\"interval_seconds\":%.0f,\"cpu_percent\":%.0f,\"memory_mb\":%.0f,\"disk_write_mb_per_s\":%.0f,\"sustained_seconds\":%.0f,\"cooldown_seconds\":%.0f,\"notifications\":%s",
 		os.get_pid(),
 		config.interval_seconds,
 		config.cpu_percent,
 		config.memory_mb,
+		config.disk_write_mb_per_s,
 		config.sustained_seconds,
 		config.cooldown_seconds,
 		log_string(fmt.tprintf("%v", backend)),
@@ -319,12 +324,13 @@ monitor_tick :: proc() -> f64 {
 		body := alert_description(alert)
 		notified := notify(alert_title(alert), body)
 		log_event(monitor.log, "alert", fmt.tprintf(
-			"\"kind\":%s,\"name\":%s,\"processes\":%d,\"cpu_percent\":%.1f,\"memory_bytes\":%d,\"sustained_seconds\":%.0f,\"pids\":[%s],\"notified\":%v",
+			"\"kind\":%s,\"name\":%s,\"processes\":%d,\"cpu_percent\":%.1f,\"memory_bytes\":%d,\"disk_write_bps\":%.0f,\"sustained_seconds\":%.0f,\"pids\":[%s],\"notified\":%v",
 			log_string(alert_kind_text(alert.kind)),
 			log_string(alert.name),
 			alert.count,
 			alert.cpu_percent,
 			alert.memory_bytes,
+			alert.disk_write_bps,
 			time.duration_seconds(alert.sustained),
 			alert_pid_list(alert),
 			notified,

@@ -20,7 +20,7 @@ import MTL "vendor:darwin/Metal"
 
 // Reference dimensions at the default 10 pt font size (used for initial window
 // creation and tests; live layout always derives from Panel_Metrics).
-PANEL_WIDTH :: 660
+PANEL_WIDTH :: 725
 PANEL_MIN_HEIGHT :: 150
 PANEL_MAX_HEIGHT :: 544
 PANEL_PROCESS_RANK_CHARS :: 6
@@ -37,9 +37,11 @@ PANEL_CHART_MAX_POINTS :: 32
 UI_GROUP_LIMIT :: 10
 UI_GROUP_MIN_PERCENT :: 0.5
 UI_GROUP_MEMORY_MIN_MB :: 1024
+UI_GROUP_DISK_WRITE_MIN_KBS :: 100
 UI_PROCESS_LIMIT_PER_GROUP :: 4
 UI_PROCESS_MIN_PERCENT :: 1.0
 UI_PROCESS_MEMORY_MIN_MB :: 512
+UI_PROCESS_DISK_WRITE_MIN_KBS :: 100
 
 // Panel_Metrics derives every layout and typography measurement from font_size
 // so changing the font size rescales the entire UI cleanly in integer points.
@@ -61,17 +63,19 @@ Panel_Metrics :: struct {
 	pad_y:            f32,
 	rank_w:           f32,
 	process_rank_w:   f32,
-	cpu_w:            f32,
-	gpu_w:            f32,
-	memory_w:         f32,
-	window_cpu_w:     f32,
-	spark_w:          f32,
-	window_memory_w:  f32,
-	rollup_cpu_time_w: f32,
-	rollup_cpu_avg_w:  f32,
-	rollup_cpu_peak_w: f32,
-	rollup_mem_avg_w:  f32,
-	rollup_mem_peak_w: f32,
+	cpu_w:               f32,
+	gpu_w:               f32,
+	memory_w:            f32,
+	disk_write_w:        f32,
+	window_cpu_w:        f32,
+	spark_w:             f32,
+	window_memory_w:     f32,
+	rollup_cpu_time_w:   f32,
+	rollup_cpu_avg_w:    f32,
+	rollup_cpu_peak_w:   f32,
+	rollup_mem_avg_w:    f32,
+	rollup_mem_peak_w:   f32,
+	rollup_disk_write_w: f32,
 	range_seg_w:       f32,
 	chart_axis_h:     f32,
 	chart_gap:        f32,
@@ -110,7 +114,7 @@ panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
 		seg_h + row_sp +
 		btn_h + sec_sp +
 		math.round(18 * u) + math.round(4 * u) +
-		5 * check_h + 4 * check_sp +
+		6 * check_h + 5 * check_sp +
 		sec_sp + btn_h + pad_v + max(2, math.round(2.5 * u))
 
 	return {
@@ -131,17 +135,19 @@ panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
 		pad_y            = max(4, math.round(6 * u)),
 		rank_w           = math.round(20 * u),
 		process_rank_w   = math.round(30 * u),
-		cpu_w            = math.round(38 * u),
-		gpu_w            = math.round(38 * u),
-		memory_w         = math.round(54 * u),
-		window_cpu_w     = math.round(40 * u),
-		spark_w          = math.round(52 * u),
-		window_memory_w   = math.round(62 * u),
-		rollup_cpu_time_w = math.round(58 * u),
-		rollup_cpu_avg_w  = math.round(50 * u),
-		rollup_cpu_peak_w = math.round(54 * u),
-		rollup_mem_avg_w  = math.round(60 * u),
-		rollup_mem_peak_w = math.round(64 * u),
+		cpu_w               = math.round(38 * u),
+		gpu_w               = math.round(38 * u),
+		memory_w            = math.round(54 * u),
+		disk_write_w        = math.round(60 * u),
+		window_cpu_w        = math.round(40 * u),
+		spark_w             = math.round(52 * u),
+		window_memory_w     = math.round(62 * u),
+		rollup_cpu_time_w   = math.round(58 * u),
+		rollup_cpu_avg_w    = math.round(50 * u),
+		rollup_cpu_peak_w   = math.round(54 * u),
+		rollup_mem_avg_w    = math.round(60 * u),
+		rollup_mem_peak_w   = math.round(64 * u),
+		rollup_disk_write_w = math.round(58 * u),
 		range_seg_w       = math.round(92 * u),
 		chart_axis_h      = math.round(15 * u),
 		chart_gap        = math.round(8 * u),
@@ -206,6 +212,7 @@ Panel_Control_Id :: enum u64 {
 	Settings_Check_Cpu,
 	Settings_Check_Gpu,
 	Settings_Check_Memory,
+	Settings_Check_Disk_Write,
 	Settings_Check_Window_Cpu,
 	Settings_Check_Window_Memory,
 	Settings_Cancel,
@@ -269,6 +276,7 @@ Panel_Columns :: struct {
 	cpu:           hw_interface.Rect,
 	gpu:           hw_interface.Rect,
 	memory:        hw_interface.Rect,
+	disk_write:    hw_interface.Rect,
 	window_cpu:    hw_interface.Rect,
 	spark:         hw_interface.Rect,
 	window_memory: hw_interface.Rect,
@@ -276,13 +284,14 @@ Panel_Columns :: struct {
 
 // Pure column geometry for one 8-hour rollup row/labels strip.
 Panel_Rollup_Columns :: struct {
-	rank:     hw_interface.Rect,
-	name:     hw_interface.Rect,
-	cpu_time: hw_interface.Rect,
-	cpu_avg:  hw_interface.Rect,
-	cpu_peak: hw_interface.Rect,
-	mem_avg:  hw_interface.Rect,
-	mem_peak: hw_interface.Rect,
+	rank:       hw_interface.Rect,
+	name:       hw_interface.Rect,
+	cpu_time:   hw_interface.Rect,
+	cpu_avg:    hw_interface.Rect,
+	cpu_peak:   hw_interface.Rect,
+	mem_avg:    hw_interface.Rect,
+	mem_peak:   hw_interface.Rect,
+	disk_write: hw_interface.Rect,
 }
 
 // Pure maximized block geometry for one group card.
@@ -352,7 +361,7 @@ panel_rollup_header :: proc() -> string {
 
 panel_stats :: proc() -> Stat_Selection {
 	if ui_state.snapshot == nil {
-		return {cpu = true, memory = true, window_cpu = true, window_memory = true}
+		return {cpu = true, memory = true, disk_write = true, window_cpu = true, window_memory = true}
 	}
 	return config_stat_selection(ui_state.snapshot.config)
 }
@@ -371,6 +380,10 @@ panel_name_chars :: proc(stats: Stat_Selection) -> int {
 	}
 	if stats.memory {
 		fixed += m.memory_w
+		columns += 1
+	}
+	if stats.disk_write {
+		fixed += m.disk_write_w
 		columns += 1
 	}
 	if stats.window_cpu {
@@ -416,6 +429,11 @@ panel_compute_columns :: proc(bounds: hw_interface.Rect, stats: Stat_Selection, 
 		cols.window_cpu = {right, bounds.y, m.window_cpu_w, bounds.h}
 		right -= m.row_gap
 	}
+	if stats.disk_write {
+		right -= m.disk_write_w
+		cols.disk_write = {right, bounds.y, m.disk_write_w, bounds.h}
+		right -= m.row_gap
+	}
 	if stats.memory {
 		right -= m.memory_w
 		cols.memory = {right, bounds.y, m.memory_w, bounds.h}
@@ -441,6 +459,10 @@ panel_compute_columns :: proc(bounds: hw_interface.Rect, stats: Stat_Selection, 
 panel_compute_rollup_columns :: proc(bounds: hw_interface.Rect, m: Panel_Metrics) -> Panel_Rollup_Columns {
 	cols: Panel_Rollup_Columns
 	right := bounds.x + bounds.w
+
+	right -= m.rollup_disk_write_w
+	cols.disk_write = {right, bounds.y, m.rollup_disk_write_w, bounds.h}
+	right -= m.row_gap
 
 	right -= m.rollup_mem_peak_w
 	cols.mem_peak = {right, bounds.y, m.rollup_mem_peak_w, bounds.h}
@@ -1266,6 +1288,9 @@ panel_draw_rollup_popover_rows :: proc(
 		if row.mem_peak_text != "" {
 			panel_draw_stat_cell(scene, cols.mem_peak, row.mem_peak_text, row.mem_peak_rank, m)
 		}
+		if row.disk_write_text != "" {
+			panel_draw_stat_cell(scene, cols.disk_write, row.disk_write_text, row.disk_write_rank, m)
+		}
 
 		status_rect := hw_interface.Rect{cols.name.x, row1.y, max(24, inner0.x + inner0.w - cols.name.x), row1.h}
 		status_color := t.ink if row.active else t.muted
@@ -1291,6 +1316,7 @@ panel_draw_rollup_labels :: proc(scene: ^hw_interface.Scene, bounds: hw_interfac
 	hw_interface.label(scene, cols.cpu_peak, hw_interface.swiss_upper_string(scene, "Peak CPU"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
 	hw_interface.label(scene, cols.mem_avg, hw_interface.swiss_upper_string(scene, "Avg mem"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
 	hw_interface.label(scene, cols.mem_peak, hw_interface.swiss_upper_string(scene, "Peak mem"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
+	hw_interface.label(scene, cols.disk_write, hw_interface.swiss_upper_string(scene, "Written"), m.font_label, t.muted, .Bold, .Right, fit = true, tracking = 0.09)
 }
 
 panel_draw_rollup_blocks :: proc(
@@ -1366,6 +1392,9 @@ panel_draw_rollup_blocks :: proc(
 		}
 		if row.mem_peak_text != "" {
 			panel_draw_stat_cell(scene, cols.mem_peak, row.mem_peak_text, row.mem_peak_rank, m)
+		}
+		if row.disk_write_text != "" {
+			panel_draw_stat_cell(scene, cols.disk_write, row.disk_write_text, row.disk_write_rank, m)
 		}
 
 		// Row 1: active/exited status and recorded duration.
@@ -1447,6 +1476,9 @@ panel_draw_stat_labels :: proc(scene: ^hw_interface.Scene, bounds: hw_interface.
 	}
 	if stats.memory {
 		hw_interface.label(scene, cols.memory, hw_interface.swiss_upper_string(scene, "Memory"), m.font_label, t.muted, .Bold, .Right, tracking = 0.09)
+	}
+	if stats.disk_write {
+		hw_interface.label(scene, cols.disk_write, hw_interface.swiss_upper_string(scene, "Write"), m.font_label, t.muted, .Bold, .Right, tracking = 0.09)
 	}
 	if stats.window_cpu {
 		win_lbl := hw_interface.swiss_upper_string(scene, fmt.tprintf("%s CPU", window))
@@ -1579,6 +1611,9 @@ panel_draw_data_row :: proc(
 	}
 	if stats.memory && row.memory != "" {
 		panel_draw_stat_cell(scene, cols.memory, row.memory, row.memory_rank, m)
+	}
+	if stats.disk_write && row.disk_write != "" {
+		panel_draw_stat_cell(scene, cols.disk_write, row.disk_write, row.disk_write_rank, m)
 	}
 	if stats.window_cpu {
 		if row.window_cpu != "" {
@@ -1908,6 +1943,8 @@ panel_draw_settings_view :: proc(scene: ^hw_interface.Scene, card: hw_interface.
 	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Gpu), {x, y, w, m.settings_check_h}, "GPU", settings.draft.show_gpu)
 	y += m.settings_check_h + check_sp
 	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Memory), {x, y, w, m.settings_check_h}, "Memory", settings.draft.show_memory)
+	y += m.settings_check_h + check_sp
+	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Disk_Write), {x, y, w, m.settings_check_h}, "Disk writes", settings.draft.show_disk_write)
 	y += m.settings_check_h + check_sp
 	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Window_Cpu), {x, y, w, m.settings_check_h}, "10-minute CPU average", settings.draft.show_window_cpu)
 	y += m.settings_check_h + check_sp

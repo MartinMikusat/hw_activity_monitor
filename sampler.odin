@@ -29,21 +29,48 @@ Mach_Timebase :: struct {
 	denom: u32,
 }
 
+// Rusage_Info_V2 matches macOS <sys/resource.h> struct rusage_info_v2 so
+// proc_pid_rusage(.V2) can report physical disk I/O alongside CPU and memory.
+Rusage_Info_V2 :: struct {
+	ri_uuid:                  [16]u8,
+	ri_user_time:             u64,
+	ri_system_time:           u64,
+	ri_pkg_idle_wkups:        u64,
+	ri_interrupt_wkups:       u64,
+	ri_pageins:               u64,
+	ri_wired_size:            u64,
+	ri_resident_size:         u64,
+	ri_phys_footprint:        u64,
+	ri_proc_start_abstime:    u64,
+	ri_proc_exit_abstime:     u64,
+	ri_child_user_time:       u64,
+	ri_child_system_time:     u64,
+	ri_child_pkg_idle_wkups:  u64,
+	ri_child_interrupt_wkups: u64,
+	ri_child_pageins:         u64,
+	ri_child_elapsed_abstime: u64,
+	ri_diskio_bytesread:      u64,
+	ri_diskio_byteswritten:   u64,
+}
+#assert(size_of(Rusage_Info_V2) == 160)
+
 Sampler :: struct {
-	previous_total:   map[posix.pid_t]u64, // pid -> cumulative CPU ticks (native rusage)
-	previous_ps:      map[posix.pid_t]f64, // pid -> cumulative CPU seconds (/bin/ps fallback)
-	previous_gpu:     map[posix.pid_t]u64, // pid -> cumulative GPU nanoseconds
-	details:          map[posix.pid_t]Detail_Entry, // pid -> label, read once per process
-	args_buffer:      []byte,
-	last_tick:        time.Tick,
-	ticks_to_seconds: f64,
-	has_previous:     bool,
+	previous_total:      map[posix.pid_t]u64, // pid -> cumulative CPU ticks (native rusage)
+	previous_ps:         map[posix.pid_t]f64, // pid -> cumulative CPU seconds (/bin/ps fallback)
+	previous_gpu:        map[posix.pid_t]u64, // pid -> cumulative GPU nanoseconds
+	previous_disk_write: map[posix.pid_t]u64, // pid -> cumulative physical bytes written
+	details:             map[posix.pid_t]Detail_Entry, // pid -> label, read once per process
+	args_buffer:         []byte,
+	last_tick:           time.Tick,
+	ticks_to_seconds:    f64,
+	has_previous:        bool,
 }
 
 sampler_destroy :: proc(sampler: ^Sampler) {
 	delete(sampler.previous_total)
 	delete(sampler.previous_ps)
 	delete(sampler.previous_gpu)
+	delete(sampler.previous_disk_write)
 	for _, entry in sampler.details {
 		delete(entry.name)
 		delete(entry.detail)
@@ -88,7 +115,9 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 
 	previous := sampler.previous_total
 	previous_ps := sampler.previous_ps
+	previous_disk_write := sampler.previous_disk_write
 	fresh := make(map[posix.pid_t]u64, len(pids), context.allocator)
+	fresh_disk_write := make(map[posix.pid_t]u64, len(pids), context.allocator)
 	fresh_details := make(map[posix.pid_t]Detail_Entry, len(pids), context.allocator)
 	inaccessible := make(map[posix.pid_t]struct{}, 64, scratch)
 	if sampler.args_buffer == nil {
@@ -102,8 +131,8 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 			continue
 		}
 		pid := posix.pid_t(pid_value)
-		usage: darwin.rusage_info_v0
-		if darwin.proc_pid_rusage(pid, .V0, &usage) != 0 {
+		usage: Rusage_Info_V2
+		if darwin.proc_pid_rusage(pid, .V2, &usage) != 0 {
 			inaccessible[pid] = {}
 			continue
 		}
@@ -124,7 +153,14 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 			gpu_fraction = f64(gpu_total-old_gpu) / 1e9 / wall_seconds
 		}
 
+		disk_write_total := usage.ri_diskio_byteswritten
+		disk_write_bps: f64
+		if old_write, found := previous_disk_write[pid]; found && wall_seconds > 0 && disk_write_total >= old_write {
+			disk_write_bps = f64(disk_write_total-old_write) / wall_seconds
+		}
+
 		fresh[pid] = total
+		fresh_disk_write[pid] = disk_write_total
 		name := filepath.base(string(path_buffer[:path_length]))
 		entry, known := sampler.details[pid]
 		if known && entry.name == name {
@@ -143,12 +179,13 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 		}
 		fresh_details[pid] = entry
 		append(&samples, Process_Sample{
-			pid          = i32(pid),
-			name         = strings.clone(name, scratch),
-			detail       = strings.clone(entry.detail, scratch),
-			cpu_fraction = fraction,
-			gpu_fraction = gpu_fraction,
-			memory_bytes = usage.ri_phys_footprint,
+			pid            = i32(pid),
+			name           = strings.clone(name, scratch),
+			detail         = strings.clone(entry.detail, scratch),
+			cpu_fraction   = fraction,
+			gpu_fraction   = gpu_fraction,
+			memory_bytes   = usage.ri_phys_footprint,
+			disk_write_bps = disk_write_bps,
 		})
 	}
 
@@ -187,9 +224,11 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 	delete(previous) // counters of exited processes disappear with the old map
 	delete(previous_ps)
 	delete(sampler.previous_gpu)
+	delete(previous_disk_write)
 	sampler.previous_total = fresh
 	sampler.previous_ps = fresh_ps
 	sampler.previous_gpu = gpu_totals
+	sampler.previous_disk_write = fresh_disk_write
 	sampler.last_tick = now
 	sampler.has_previous = true
 	return samples[:]

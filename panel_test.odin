@@ -361,3 +361,45 @@ panel_rollup_maximized_scene_composes_with_range_toggle :: proc(t: ^testing.T) {
 	testing.expect(t, pop_live, "Live segment must be registered in popover mode")
 	testing.expect(t, pop_8h, "8h segment must be registered in popover mode")
 }
+
+@(test)
+panel_disk_write_columns_and_settings_checkbox :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	stats := config_stat_selection(config_defaults())
+	testing.expect(t, stats.disk_write, "disk_write stat column should be enabled by default")
+
+	cols := panel_compute_columns({0, 0, m.panel_width - m.pad_x * 2 - 12, m.row_height}, stats, show_spark = true, m = m)
+	testing.expect(t, cols.disk_write.w == m.disk_write_w, "live disk_write column width")
+	testing.expect(t, cols.memory.x + cols.memory.w < cols.disk_write.x, "memory sits left of disk_write")
+	testing.expect(t, cols.disk_write.x + cols.disk_write.w < cols.window_cpu.x, "disk_write sits left of window_cpu")
+
+	rcols := panel_compute_rollup_columns({0, 0, m.panel_width - m.pad_x * 2 - 12, m.row_height}, m)
+	testing.expect(t, rcols.disk_write.w == m.rollup_disk_write_w, "rollup disk_write column width")
+	testing.expect(t, rcols.mem_peak.x + rcols.mem_peak.w < rcols.disk_write.x, "mem_peak sits left of rollup disk_write")
+
+	scene := new(hw_interface.Scene)
+	defer {
+		hw_interface.scene_destroy(scene)
+		free(scene)
+	}
+	settings.open = true
+	settings.draft = config_defaults()
+	settings.texts[.Window] = "10"
+	settings.texts[.Interval] = "5"
+	defer {
+		settings.open = false
+		settings.texts[.Window] = ""
+		settings.texts[.Interval] = ""
+	}
+	panel_compose_scene(scene, {m.panel_width, m.settings_height}, nil, .Popover, dark = false, now_s = 1.0, font_size = m.font_size)
+	testing.expect(t, !scene.overflow, "settings scene with disk writes checkbox must not overflow")
+	found_cb := false
+	for item in hw_interface.controls(scene) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Check_Disk_Write) {
+			found_cb = true
+			break
+		}
+	}
+	testing.expect(t, found_cb, "settings scene must register Settings_Check_Disk_Write")
+}
