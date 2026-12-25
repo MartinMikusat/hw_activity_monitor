@@ -199,7 +199,7 @@ test_rollup_load_rejects_missing_corrupt_truncated :: proc(t: ^testing.T) {
 	testing.expect(t, !rollup_load(&loaded, missing_path, base), "missing file is rejected")
 	testing.expect_value(t, len(loaded.entries), 0)
 
-	testing.expect(t, os.write_entire_file(garbage_path, transmute([]byte)("not a rollup file at all, not even close")) == nil)
+	testing.expect(t, os.write_entire_file(garbage_path, transmute([]byte)string("not a rollup file at all, not even close")) == nil)
 	testing.expect(t, !rollup_load(&loaded, garbage_path, base), "bad magic is rejected")
 	testing.expect_value(t, len(loaded.entries), 0)
 

@@ -88,14 +88,14 @@ panel_apply_docked_window_style :: proc() {
 		msg_void_i(
 			window,
 			sel_registerName("setCollectionBehavior:"),
-			int(AK.WindowCollectionBehavior{.CanJoinAllSpaces, .FullScreenAuxiliary}),
+			int(transmute(NS.UInteger)AK.WindowCollectionBehavior{.CanJoinAllSpaces, .FullScreenAuxiliary}),
 		)
 	} else {
 		msg_void_i(window, sel_registerName("setLevel:"), PANEL_WINDOW_LEVEL_STATUS)
 		msg_void_i(
 			window,
 			sel_registerName("setCollectionBehavior:"),
-			int(AK.WindowCollectionBehavior{.Transient, .FullScreenAuxiliary}),
+			int(transmute(NS.UInteger)AK.WindowCollectionBehavior{.Transient, .FullScreenAuxiliary}),
 		)
 	}
 }
