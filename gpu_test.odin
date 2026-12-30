@@ -5,30 +5,16 @@ import "core:testing"
 import "core:time"
 
 @(test)
-test_gpu_time_by_pid :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	first := gpu_time_by_pid(context.temp_allocator)
-	defer delete(first)
-	found := false
-	for pid, ns in first {
-		// A nonzero entry also proves the "pid N, name" creator parse: only
-		// numbered creators get into the map at all.
-		if pid > 0 && ns > 0 {
-			found = true
-			break
-		}
-	}
-	testing.expect(t, found, "no process has accumulated GPU time")
-}
-
-@(test)
 test_gpu_client_times :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	first := gpu_client_times(context.temp_allocator)
 	testing.expect(t, len(first) > 0, "no GPU clients found")
-	for key in first {
+	found := false
+	for key, ns in first {
 		testing.expect(t, key.entry_id != 0 && key.pid > 0)
+		if ns > 0 do found = true
 	}
+	testing.expect(t, found, "no process has accumulated GPU time")
 	time.sleep(10 * time.Millisecond)
 	second := gpu_client_times(context.temp_allocator)
 	for key, ns in second {

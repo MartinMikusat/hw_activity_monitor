@@ -88,6 +88,7 @@ Ui_Snapshot :: struct {
 	total_percent: f64,
 	process_count: int,
 	config:        Config,
+	config_gen:    u64,
 	rows:          []Ui_Row,
 	groups_text:   string, // for the Copy button
 	rollup_rows:   []Ui_Rollup_Row,
@@ -105,6 +106,7 @@ Ui_State :: struct {
 
 ui_state: Ui_State
 ui_snapshot_applied: bool
+ui_saved_config_gen: u64 // Main thread only.
 
 // ------------------------------------------------------------------- model
 
@@ -212,6 +214,7 @@ Ui_Build_Options :: struct {
 	total_percent: f64,
 	process_count: int,
 	config:        Config, // the snapshot carries it for the settings modal
+	config_gen:    u64,
 	display:       ^Ui_Display_State,
 	now:           time.Tick,
 }
@@ -315,6 +318,15 @@ ui_process_eligible :: proc(sample: Process_Sample, config: Config) -> bool {
 	memory_active := sample.memory_bytes >= u64(UI_PROCESS_MEMORY_MIN_MB) * (1 << 20)
 	disk_write_active := sample.disk_write_bps >= f64(UI_PROCESS_DISK_WRITE_MIN_KBS) * 1024
 	return cpu_active || memory_active || disk_write_active
+}
+
+// Stable uses averages to avoid flicker. Live also admits instantaneous spikes.
+ui_group_eligible :: proc(entry: Ranked_Group, live: bool) -> bool {
+	cpu := max(entry.cpu_avg, entry.group.cpu_percent) if live else entry.cpu_avg
+	writes := max(entry.disk_write_avg, entry.group.disk_write_bps) if live else entry.disk_write_avg
+	return cpu >= UI_GROUP_MIN_PERCENT ||
+	       entry.group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20) ||
+	       writes >= f64(UI_GROUP_DISK_WRITE_MIN_KBS) * 1024
 }
 
 // ui_build_rows renders the panel contents: a header, then each top group with
@@ -425,13 +437,7 @@ ui_build_rows :: proc(
 				break
 			}
 			group := entry.group
-			// The CPU floor is judged on the windowed average, not the instant
-			// sample: a group hovering at the floor would otherwise flicker in and
-			// out of the list (and resize the panel) every tick.
-			cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
-			memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
-			disk_write_active := entry.disk_write_avg >= f64(UI_GROUP_DISK_WRITE_MIN_KBS) * 1024
-			if !cpu_active && !memory_active && !disk_write_active {
+			if !ui_group_eligible(entry, live) {
 				continue
 			}
 			if options.display != nil && group.name in options.display.groups {
@@ -444,16 +450,7 @@ ui_build_rows :: proc(
 		if chosen_groups >= UI_GROUP_LIMIT {
 			break
 		}
-		if group_chosen[idx] {
-			continue
-		}
-		group := entry.group
-		cpu_check := max(entry.cpu_avg, group.cpu_percent) if live else entry.cpu_avg
-		disk_write_check := max(entry.disk_write_avg, group.disk_write_bps) if live else entry.disk_write_avg
-		cpu_active := cpu_check >= UI_GROUP_MIN_PERCENT
-		memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
-		disk_write_active := disk_write_check >= f64(UI_GROUP_DISK_WRITE_MIN_KBS) * 1024
-		if !cpu_active && !memory_active && !disk_write_active {
+		if group_chosen[idx] || !ui_group_eligible(entry, live) {
 			continue
 		}
 		group_chosen[idx] = true
@@ -513,15 +510,15 @@ ui_build_rows :: proc(
 			if stats.window_cpu {
 				row.window_cpu = percent_text(trend.cpu_avg, allocator)
 				append(&group_wcpu_metrics, Ui_Metric_Entry{group_row_index, trend.cpu_avg})
-				row.cpu_peak = trend.cpu_peak
-				row.memory_peak = trend.memory_peak
-				if len(trend.samples) >= 2 {
-					row.spark = make([]f32, len(trend.samples), allocator)
-					row.spark_memory = make([]f32, len(trend.samples), allocator)
-					for sample, index in trend.samples {
-						row.spark[index] = f32(sample.cpu_percent)
-						row.spark_memory[index] = f32(sample.memory_bytes)
-					}
+			}
+			row.cpu_peak = trend.cpu_peak
+			row.memory_peak = trend.memory_peak
+			if len(trend.samples) > 0 {
+				row.spark = make([]f32, len(trend.samples), allocator)
+				row.spark_memory = make([]f32, len(trend.samples), allocator)
+				for sample, index in trend.samples {
+					row.spark[index] = f32(sample.cpu_percent)
+					row.spark_memory[index] = f32(sample.memory_bytes)
 				}
 			}
 			if stats.window_memory {
@@ -809,14 +806,18 @@ ui_order_append_block :: proc(ordered: ^[dynamic]Ui_Row, rows: []Ui_Row, entry: 
 			break
 		}
 	}
+	kept := 0
 	for pid in entry.pids {
 		for row in rows {
 			if row.kind == .Process && row.key == entry.name && row.pid == pid {
+				entry.pids[kept] = pid
+				kept += 1
 				append(ordered, row)
 				break
 			}
 		}
 	}
+	resize(&entry.pids, kept)
 	for row in rows {
 		if row.kind != .Process || row.key != entry.name {
 			continue
@@ -1004,10 +1005,7 @@ ui_groups_text :: proc(
 	shown := 0
 	for entry in ranked {
 		group := entry.group
-		cpu_active := entry.cpu_avg >= UI_GROUP_MIN_PERCENT
-		memory_active := group.memory_bytes >= u64(UI_GROUP_MEMORY_MIN_MB) * (1 << 20)
-		disk_write_active := entry.disk_write_avg >= f64(UI_GROUP_DISK_WRITE_MIN_KBS) * 1024
-		if !cpu_active && !memory_active && !disk_write_active {
+		if !ui_group_eligible(entry, live) {
 			continue
 		}
 		if shown >= UI_GROUP_LIMIT {
@@ -1093,9 +1091,26 @@ Event_Summary :: struct {
 // per kind and name with a count and time span, and the other events are
 // listed by their last few occurrences.
 ui_events_text :: proc(path: string, builder: ^strings.Builder) {
-	data, err := os.read_entire_file(path, context.temp_allocator)
+	file, err := os.open(path)
 	if err != nil {
 		return
+	}
+	defer os.close(file)
+	size, size_err := os.file_size(file)
+	if size_err != nil || size <= 0 {
+		return
+	}
+	offset := max(i64(0), size - 256 * 1024)
+	data := make([]byte, int(size - offset), context.temp_allocator)
+	n, read_err := os.read_at(file, data, offset)
+	if read_err != nil || n != len(data) {
+		return
+	}
+	// A tail can start inside a JSON object. Parse only complete lines.
+	if offset > 0 {
+		for len(data) > 0 && data[0] != '\n' {
+			data = data[1:]
+		}
 	}
 	lines := strings.split_lines(strings.trim_space(string(data)), context.temp_allocator)
 	lines = lines[max(0, len(lines) - DIAGNOSTICS_LOG_LINES):]
@@ -1380,6 +1395,7 @@ ui_post_snapshot :: proc(
 		total_percent = options.total_percent,
 		process_count = options.process_count,
 		config        = options.config,
+		config_gen    = options.config_gen,
 		rows          = rows,
 		groups_text   = ui_groups_text(groups, samples, trends, options.config, context.allocator),
 		rollup_rows   = rollup_rows,
@@ -1396,6 +1412,14 @@ ui_apply_snapshot_c :: proc "c" (raw_snapshot: rawptr) {
 	ui_apply_snapshot((^Ui_Snapshot)(raw_snapshot))
 }
 
+ui_preserve_saved_config :: proc(snapshot, previous: ^Ui_Snapshot, saved_gen: u64) {
+	if previous != nil && snapshot.config_gen < saved_gen {
+		safelist := snapshot.config.safelist
+		snapshot.config = previous.config
+		snapshot.config.safelist = safelist
+	}
+}
+
 // ui_apply_snapshot runs on the main thread: title, panel content, then frees
 // the snapshot it replaced.
 ui_apply_snapshot :: proc(snapshot: ^Ui_Snapshot) {
@@ -1403,8 +1427,9 @@ ui_apply_snapshot :: proc(snapshot: ^Ui_Snapshot) {
 	// wide (" 5%", "12%") and only reaches four at 100%; with the monospaced
 	// status font and the pinned item length the width stays put.
 	ui_set_status_title(fmt.tprintf("%2.0f%%", snapshot.total_percent))
-	ui_snapshot_reorder(snapshot)
 	previous := ui_state.snapshot
+	ui_preserve_saved_config(snapshot, previous, ui_saved_config_gen)
+	ui_snapshot_reorder(snapshot)
 	// When the panel is hidden, the worker skips rebuilding 8h rollup rows on
 	// unchanged minutes. Carry over the previous snapshot's rollup strings and
 	// rows so opening the 8h tab never flashes empty.

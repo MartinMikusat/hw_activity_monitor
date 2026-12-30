@@ -94,6 +94,17 @@ test_ui_rows_carry_windowed_stats_and_sparkline :: proc(t: ^testing.T) {
 	testing.expect_value(t, rows[2].window_cpu, "")
 	testing.expect_value(t, len(rows[2].spark), 0)
 
+	display: Ui_Display_State
+	defer ui_display_destroy(&display)
+	options := test_options(5, 1, &display)
+	options.config.show_window_cpu = false
+	hidden := ui_build_rows(groups, samples, trends, options, context.temp_allocator)
+	testing.expect_value(t, hidden[1].window_cpu, "")
+	testing.expect_value(t, len(hidden[1].spark), 2)
+	testing.expect_value(t, len(hidden[1].spark_memory), 2)
+	testing.expect_value(t, hidden[1].cpu_peak, f64(30))
+	testing.expect_value(t, hidden[1].memory_peak, u64(3 << 30))
+
 	// The GPU column carries the group's summed GPU load and the process's own.
 	gpu_samples := []Process_Sample{
 		{pid = 7, name = "leak", cpu_fraction = 0.3, gpu_fraction = 0.25, memory_bytes = 3 << 30},
@@ -244,6 +255,40 @@ test_format_bytes_units :: proc(t: ^testing.T) {
 	testing.expect_value(t, format_bytes_delta(0), "0")
 	testing.expect_value(t, format_bytes_delta(2 << 30), "+2.00 GB")
 	testing.expect_value(t, format_bytes_delta(-(2 << 30)), "-2.00 GB")
+}
+
+@(test)
+test_ui_saved_config_survives_stale_snapshot :: proc(t: ^testing.T) {
+	previous := Ui_Snapshot{config = {interval_seconds = 2.5, row_order = .Stable}}
+	incoming := Ui_Snapshot{config_gen = 4, config = {interval_seconds = 10, safelist = []string{"worker"}}}
+	ui_preserve_saved_config(&incoming, &previous, 5)
+	testing.expect_value(t, incoming.config.interval_seconds, f64(2.5))
+	testing.expect_value(t, incoming.config.row_order, Row_Order.Stable)
+	testing.expect_value(t, incoming.config.safelist[0], "worker")
+	incoming.config_gen = 5
+	incoming.config.interval_seconds = 3
+	ui_preserve_saved_config(&incoming, &previous, 5)
+	testing.expect_value(t, incoming.config.interval_seconds, f64(3))
+}
+
+@(test)
+test_ui_order_drops_exited_pids_before_adding_newcomers :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	order: Panel_Order
+	defer ui_order_destroy(&order)
+	rows := []Ui_Row{
+		{kind = .Group, key = "A"},
+		{kind = .Process, key = "A", pid = 1},
+		{kind = .Process, key = "A", pid = 2},
+	}
+	_ = ui_order_rows(&order, rows, tick_at(0), 600*time.Second, context.temp_allocator)
+	rows[1].pid = 3
+	ordered := ui_order_rows(&order, rows, tick_at(5), 600*time.Second, context.temp_allocator)
+	testing.expect_value(t, len(order.groups[0].pids), 2)
+	testing.expect_value(t, order.groups[0].pids[0], i32(2))
+	testing.expect_value(t, order.groups[0].pids[1], i32(3))
+	testing.expect_value(t, ordered[1].pid, i32(2))
+	testing.expect_value(t, ordered[2].pid, i32(3))
 }
 
 @(test)

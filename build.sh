@@ -34,12 +34,11 @@ case "$MODE" in
     ;;
   release)
     FLAGS="-o:speed"
-    # The release tool compiles the version and feed in; without them the app never updates.
-    if [ -n "${HW_UPDATE_VERSION:-}" ]; then
-      # A version without the feed URL and team ID would compile a build that
-      # silently never updates, so refuse it here instead of defining blanks.
-      if [ -z "${HW_UPDATE_FEED_URL:-}" ] || [ -z "${HW_UPDATE_TEAM_ID:-}" ]; then
-        echo "build.sh: HW_UPDATE_VERSION requires HW_UPDATE_FEED_URL and HW_UPDATE_TEAM_ID" >&2
+    # The release tool compiles the version, feed and team in; a build missing
+    # any of them never updates, so the three are all-or-none.
+    if [ -n "${HW_UPDATE_VERSION:-}" ] || [ -n "${HW_UPDATE_FEED_URL:-}" ] || [ -n "${HW_UPDATE_TEAM_ID:-}" ]; then
+      if [ -z "${HW_UPDATE_VERSION:-}" ] || [ -z "${HW_UPDATE_FEED_URL:-}" ] || [ -z "${HW_UPDATE_TEAM_ID:-}" ]; then
+        echo "build.sh: HW_UPDATE_VERSION, HW_UPDATE_FEED_URL and HW_UPDATE_TEAM_ID must be set together" >&2
         exit 2
       fi
       FLAGS="$FLAGS -define:HW_UPDATE_VERSION=$HW_UPDATE_VERSION -define:HW_UPDATE_FEED_URL=$HW_UPDATE_FEED_URL -define:HW_UPDATE_TEAM_ID=$HW_UPDATE_TEAM_ID"

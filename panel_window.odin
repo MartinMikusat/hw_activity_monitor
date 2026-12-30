@@ -292,16 +292,11 @@ panel_window_set_frame :: proc(width, height: f32) {
 	panel_sync_layer(width, height)
 }
 
-// panel_window_position puts the panel under the status item, centered on the
-// icon and clamped to the screen — or keeps the user's docked position when
-// docked in popover mode.
-panel_window_position :: proc() {
+// A hidden, undocked panel can still report the screen from its last opening.
+panel_active_screen_visible_frame :: proc() -> NS.Rect {
 	window := panel_window.window
-	if window == nil {
-		return
-	}
 	screen: ^AK.Screen
-	if panel_docked || panel_window.docked_position_valid || panel_window.visible {
+	if window != nil && (panel_docked || panel_window.docked_position_valid || panel_window.visible) {
 		screen = cast(^AK.Screen)msg_id0(window, sel_registerName("screen"))
 	}
 	if screen == nil && ui_state.button != nil {
@@ -313,7 +308,15 @@ panel_window_position :: proc() {
 	if screen == nil {
 		screen = AK.Screen.mainScreen()
 	}
-	visible := screen != nil ? screen->visibleFrame() : panel_ns(0, 0, 1440, 900)
+	return screen != nil ? screen->visibleFrame() : panel_ns(0, 0, 1440, 900)
+}
+
+panel_window_position :: proc() {
+	window := panel_window.window
+	if window == nil {
+		return
+	}
+	visible := panel_active_screen_visible_frame()
 
 	visible_min_x := f64(visible.origin.x)
 	visible_min_y := f64(visible.origin.y)
@@ -342,9 +345,7 @@ panel_window_position :: proc() {
 	x := center_x - width / 2
 	x = min(max(x, visible_min_x + PANEL_SCREEN_MARGIN), visible_max_x - width - PANEL_SCREEN_MARGIN)
 	y := f64(button_rect.origin.y) - PANEL_ANCHOR_GAP - height
-	if y < visible_min_y {
-		y = f64(button_rect.origin.y + button_rect.size.height) + PANEL_ANCHOR_GAP
-	}
+	y = clamp(y, visible_min_y + PANEL_SCREEN_MARGIN, max(visible_min_y + PANEL_SCREEN_MARGIN, visible_max_y - height - PANEL_ANCHOR_GAP))
 	window->setFrame(panel_ns(x, y, width, height), false)
 	panel_sync_layer(panel.width, panel.height)
 }
@@ -364,16 +365,13 @@ panel_window_show :: proc() {
 	if window == nil {
 		return
 	}
-	if ui_state.snapshot != nil && ui_state.snapshot.config.row_order == .Live {
-		ui_sort_now()
-	}
 	panel_apply_docked_window_style()
 	panel_sync_size(force = true)
 	panel_window_position()
 	panel_window.visible = true
 	sync.atomic_store(&panel_visible_atomic, true)
 	panel_draw(force = true)
-	msg_void0(window, sel_registerName("makeKeyAndOrderFront:"))
+	msg_void_id(window, sel_registerName("makeKeyAndOrderFront:"), nil)
 	panel_draw()
 	if panel_window.view != nil {
 		_ = window->makeFirstResponder((^AK.Responder)(panel_window.view))

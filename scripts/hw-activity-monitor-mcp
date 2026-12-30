@@ -5,16 +5,24 @@
 set -eu
 
 SELF=$0
-while [ -L "$SELF" ]; do
+steps=0
+while [ -L "$SELF" ] && [ "$steps" -lt 40 ]; do
   LINK=$(readlink "$SELF")
   case "$LINK" in
     /*) SELF=$LINK ;;
     *)  SELF="$(dirname -- "$SELF")/$LINK" ;;
   esac
+  steps=$((steps + 1))
 done
 ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)
 
-if [ -n "${HW_ACTIVITY_MONITOR_BIN:-}" ] && [ -x "$HW_ACTIVITY_MONITOR_BIN" ]; then
+if [ -n "${HW_ACTIVITY_MONITOR_BIN:-}" ]; then
+  # An explicit binary is authoritative: never silently fall through to a
+  # different one when the operator's path is wrong.
+  if [ ! -x "$HW_ACTIVITY_MONITOR_BIN" ]; then
+    echo "hw-activity-monitor-mcp: HW_ACTIVITY_MONITOR_BIN is not executable: $HW_ACTIVITY_MONITOR_BIN" >&2
+    exit 1
+  fi
   exec "$HW_ACTIVITY_MONITOR_BIN" --mcp "$@"
 fi
 

@@ -39,6 +39,11 @@ update_manual_mutex: sync.Mutex
 update_manual_sema: sync.Sema
 update_manual_started: bool
 
+// update_manual_pending coalesces manual clicks: a click that arrives while one
+// check is already queued or running is dropped instead of fetching the feed
+// again, so impatient clicking cannot queue N sequential network checks.
+update_manual_pending: bool
+
 update_config :: proc() -> native_update.Config {
 	return {
 		feed_url    = UPDATE_FEED_URL,
@@ -123,7 +128,9 @@ update_check_and_install :: proc() {
 update_restart :: proc(installed: string) {
 	// Hand the last rollup window and the agent socket back before the process
 	// goes away: an update must not cost the final minute of history or leave a
-	// socket file behind that the restarted daemon has to clean up.
+	// socket file behind that the restarted daemon has to clean up. The worker
+	// stops first, so the teardown never races an in-flight tick.
+	monitor_stop_worker()
 	ipc_stop()
 	monitor_flush_rollup()
 	target := fmt.tprintf("gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
@@ -158,15 +165,20 @@ update_manual_check_worker :: proc(_: ^thread.Thread) {
 	for {
 		sync.sema_wait(&update_manual_sema)
 		update_check_and_install()
+		intrinsics.atomic_store(&update_manual_pending, false)
 	}
 }
 
 // update_check_now requests one check from the status menu's "Check for
 // Updates". It never spawns a thread per click: the worker is started once and
-// woken through its semaphore, so clicking repeatedly leaks nothing.
+// woken through its semaphore, so clicking repeatedly leaks nothing. A click
+// that arrives while a check is already pending is coalesced away.
 update_check_now :: proc() {
 	if UPDATE_VERSION == "" || UPDATE_FEED_URL == "" || UPDATE_TEAM_ID == "" {
 		log_event(monitor.log, "update_skipped", "\"reason\":\"dev_build\"")
+		return
+	}
+	if intrinsics.atomic_exchange(&update_manual_pending, true) {
 		return
 	}
 	sync.lock(&update_manual_mutex)
@@ -174,6 +186,7 @@ update_check_now :: proc() {
 		worker := thread.create(update_manual_check_worker)
 		if worker == nil {
 			sync.unlock(&update_manual_mutex)
+			intrinsics.atomic_store(&update_manual_pending, false)
 			log_event(monitor.log, "update_skipped", "\"reason\":\"busy\"")
 			return
 		}

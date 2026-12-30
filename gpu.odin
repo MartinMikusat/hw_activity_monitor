@@ -71,17 +71,6 @@ Gpu_Client_Key :: struct {
 	pid:      posix.pid_t,
 }
 
-// Snapshot totals can decrease when a client exits.
-gpu_time_by_pid :: proc(allocator := context.allocator) -> map[posix.pid_t]u64 {
-	clients := gpu_client_times(allocator)
-	defer delete(clients)
-	totals := make(map[posix.pid_t]u64, 0, allocator)
-	for key, ns in clients {
-		totals[key.pid] += ns
-	}
-	return totals
-}
-
 gpu_client_times :: proc(allocator := context.allocator) -> map[Gpu_Client_Key]u64 {
 	totals := make(map[Gpu_Client_Key]u64, 0, allocator)
 	matching := io_service_matching(GPU_ACCELERATOR_CLASS) // consumed by the lookup below

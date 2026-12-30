@@ -433,6 +433,23 @@ panel_table_width_is_stable_with_or_without_scrollbar :: proc(t: ^testing.T) {
 }
 
 @(test)
+panel_rollup_scroll_height_excludes_banner :: proc(t: ^testing.T) {
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	rows: [3]Ui_Rollup_Row
+	testing.expect_value(t, panel_measure_rollup_popover_height(rows[:], m), 6 * m.row_stride)
+	testing.expect_value(t, panel_measure_rollup_popover_height(nil, m), 2 * m.row_stride)
+}
+
+@(test)
+panel_large_font_height_fits_visible_screen :: proc(t: ^testing.T) {
+	m := panel_metrics_for(f32(FONT_SIZE_MAX))
+	limit := panel_popover_height_limit(600)
+	testing.expect(t, limit < m.settings_height)
+	testing.expect(t, limit < panel_popover_height_for_data_rows(50, m))
+	testing.expect(t, limit + f32(PANEL_SCREEN_MARGIN + PANEL_ANCHOR_GAP) <= 600)
+}
+
+@(test)
 panel_popover_height_grows_for_orphan_banner :: proc(t: ^testing.T) {
 	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
 	base := panel_popover_height_for_data_rows(5, m)

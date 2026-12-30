@@ -139,16 +139,30 @@ monitor_quit :: proc() {
 
 monitor_quit_worker :: proc(_: ^thread.Thread) {
 	context = runtime.default_context()
+	// Stop the sampler first: the socket and the rollup file are worker-owned,
+	// so tearing them down under an in-flight tick would corrupt them.
+	monitor_stop_worker()
 	ipc_stop()
 	monitor_flush_rollup()
 	log_event(monitor.log, "quit", "\"source\":\"status_menu\"")
 	// Only a copy launchd started may unload the agent. A bare development
 	// binary must never boot out the installed daemon, which it does not own.
 	if os.get_env("XPC_SERVICE_NAME", context.temp_allocator) == LAUNCH_AGENT_LABEL {
-		command := fmt.tprintf("launchctl bootout gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
-		process, start_err := os.process_start({command = {"/bin/sh", "-c", command}})
-		if start_err == nil {
-			_, _ = os.process_wait(process, 5 * time.Second)
+		target := fmt.tprintf("gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
+		// Run launchctl directly: the argv never goes through a shell, so the
+		// target cannot be reinterpreted or injected into a command string.
+		booted_out := false
+		if process, start_err := os.process_start({command = {"/bin/launchctl", "bootout", target}}); start_err == nil {
+			state, wait_err := os.process_wait(process, 5 * time.Second)
+			booted_out = wait_err == nil && state.exited && state.exit_code == 0
+		}
+		if !booted_out {
+			// Keep the failure in the event log: without the bootout, launchd
+			// restarts the daemon immediately and the quit looks like a no-op.
+			log_event(monitor.log, "quit_bootout_failed", fmt.tprintf(
+				"\"target\":%s",
+				log_string(target),
+			))
 		}
 	}
 	os.exit(0)

@@ -231,6 +231,10 @@ notify_osascript :: proc(title, body: string) -> bool {
 	}
 	state, wait_err := os.process_wait(process, 1 * time.Second)
 	if wait_err != nil {
+		// The shell outlived its cap: kill it and reap it, so a wedged notify
+		// never leaves a zombie process on the sampler thread.
+		_ = os.process_kill(process)
+		_, _ = os.process_wait(process, 1 * time.Second)
 		return false
 	}
 	return state.success

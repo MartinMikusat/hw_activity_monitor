@@ -5,8 +5,10 @@
 
 package activity_monitor
 
-import "core:fmt"
 import "core:math"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
 import AK "vendor:darwin/AppKit"
 import text_input "hw_interface:text_input"
 import "hw_interface:."
@@ -58,6 +60,12 @@ settings_field_for_id :: proc(id: text_input.Field_ID) -> (Settings_Field, bool)
 	return .Window, false
 }
 
+settings_number_text :: proc(value: f64) -> string {
+	buf: [64]byte
+	text := strconv.write_float(buf[:], value, 'f', -1, 64, nil)
+	return strings.clone(text)
+}
+
 // settings_open starts editing from the config carried by the latest snapshot,
 // so the modal always shows what the daemon is actually running.
 settings_open :: proc() {
@@ -68,8 +76,8 @@ settings_open :: proc() {
 	for field in SETTINGS_FIELDS {
 		delete(settings.texts[field])
 	}
-	settings.texts[.Window] = fmt.aprintf("%.0f", settings.draft.window_seconds / 60)
-	settings.texts[.Interval] = fmt.aprintf("%.0f", settings.draft.interval_seconds)
+	settings.texts[.Window] = settings_number_text(settings.draft.window_seconds / 60)
+	settings.texts[.Interval] = settings_number_text(settings.draft.interval_seconds)
 	settings.editing = {}
 	settings.theme_motion = {}
 	settings.row_order_motion = {}
@@ -102,13 +110,20 @@ settings_save :: proc() {
 		panel_mark_dirty()
 		return
 	}
-	path := config_path()
+	path := active_config_path != "" ? active_config_path : config_path()
+	defer {
+		if active_config_path == "" && path != "" {
+			delete(path)
+		}
+	}
 	if path == "" || !config_save(config, path) {
 		settings.message = "Could not write the config file."
 		settings.message_is_error = true
 		panel_mark_dirty()
 		return
 	}
+	monitor_request_config(config)
+	ui_saved_config_gen = sync.atomic_load(&monitor_config_gen)
 	if ui_state.snapshot != nil {
 		saved_safelist := ui_state.snapshot.config.safelist
 		next := config
@@ -118,7 +133,6 @@ settings_save :: proc() {
 			ui_sort_now()
 		}
 	}
-	monitor_request_config(config)
 	settings_close()
 }
 

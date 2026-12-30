@@ -19,9 +19,16 @@ import "core:sys/darwin"
 import "core:sys/posix"
 import "core:time"
 
+Posix_Spawn_File_Actions :: distinct rawptr
+
 foreign import system_lib "system:System"
 foreign system_lib {
 	mach_timebase_info :: proc(info: ^Mach_Timebase) -> i32 ---
+	posix_spawn_file_actions_init    :: proc "c" (actions: ^Posix_Spawn_File_Actions) -> posix.Errno ---
+	posix_spawn_file_actions_destroy :: proc "c" (actions: ^Posix_Spawn_File_Actions) -> posix.Errno ---
+	posix_spawn_file_actions_adddup2 :: proc "c" (actions: ^Posix_Spawn_File_Actions, fd, new_fd: posix.FD) -> posix.Errno ---
+	posix_spawn_file_actions_addclose :: proc "c" (actions: ^Posix_Spawn_File_Actions, fd: posix.FD) -> posix.Errno ---
+	posix_spawn_file_actions_addopen :: proc "c" (actions: ^Posix_Spawn_File_Actions, fd: posix.FD, path: cstring, flags: posix.O_Flags, mode: posix.mode_t) -> posix.Errno ---
 }
 
 Mach_Timebase :: struct {
@@ -193,7 +200,8 @@ sampler_scan_checked :: proc(sampler: ^Sampler, scratch := context.temp_allocato
 			start_abstime = usage.ri_proc_start_abstime,
 		}
 		fresh[pid] = current
-		name := filepath.base(string(path_buffer[:path_length]))
+		full_path := string(path_buffer[:path_length])
+		name := filepath.base(full_path)
 		old, entry, cached := sampler_native_previous(sampler, pid, current, name)
 		fraction, disk_write_bps: f64
 		if wall_seconds > 0 && current.cpu_ticks > old.cpu_ticks {
@@ -221,6 +229,7 @@ sampler_scan_checked :: proc(sampler: ^Sampler, scratch := context.temp_allocato
 			gpu_fraction   = gpu_fractions[pid],
 			memory_bytes   = usage.ri_phys_footprint,
 			disk_write_bps = disk_write_bps,
+			is_app_or_system = orphan_is_excluded_path(full_path),
 		}
 		bsd: darwin.proc_bsdinfo
 		if darwin.proc_pidinfo(pid, .BSDINFO, 0, &bsd, i32(size_of(bsd))) == i32(size_of(bsd)) {
@@ -277,15 +286,16 @@ Ps_Row :: struct {
 	name:        string,
 }
 
-PS_FALLBACK_TIMEOUT :: 2 * time.Second
+PS_FALLBACK_TIMEOUT :: 5 * time.Second
 
 // ps_fallback_scan invokes macOS's setuid /bin/ps once to read cumulative
 // CPU time and RSS for processes owned by other users (mds, mds_stores,
 // _spotlight, WindowServer, etc.).
 //
-// Uses os.process_start + posix.waitpid instead of os.process_exec because
-// Odin's process_wait uses kqueue EVFILT_PROC, which macOS refuses with EPERM
-// on setuid-root children like /bin/ps.
+// Calls posix_spawn directly instead of os.process_start because Odin's
+// _process_spawn calls _process_open(pid) immediately after spawn, which races
+// execve of setuid-root /bin/ps and can fail with EPERM, silently returning
+// pid == 0 and losing the child handle.
 ps_fallback_scan :: proc(inaccessible: map[posix.pid_t]struct{}, allocator := context.temp_allocator) -> []Ps_Row {
 	started := time.tick_now()
 	r, w, pipe_err := os.pipe()
@@ -294,19 +304,34 @@ ps_fallback_scan :: proc(inaccessible: map[posix.pid_t]struct{}, allocator := co
 	}
 	defer os.close(r)
 	fd := posix.FD(os.fd(r))
+	w_fd := posix.FD(os.fd(w))
 	if posix.fcntl(fd, .SETFL, i32(posix.O_NONBLOCK)) < 0 {
 		os.close(w)
 		return nil
 	}
-	process, start_err := os.process_start({
-		command = {"/bin/ps", "-axo", "pid=,ppid=,stat=,rss=,time=,comm="},
-		stdout  = w,
-	})
-	os.close(w)
-	if start_err != nil {
+
+	actions: Posix_Spawn_File_Actions
+	if posix_spawn_file_actions_init(&actions) != nil {
+		os.close(w)
 		return nil
 	}
-	pid := posix.pid_t(process.pid)
+	defer posix_spawn_file_actions_destroy(&actions)
+	if posix_spawn_file_actions_addclose(&actions, fd) != nil ||
+	   posix_spawn_file_actions_adddup2(&actions, w_fd, posix.STDOUT_FILENO) != nil ||
+	   posix_spawn_file_actions_addclose(&actions, w_fd) != nil ||
+	   posix_spawn_file_actions_addopen(&actions, posix.STDIN_FILENO, "/dev/null", {.RDWR}, {}) != nil ||
+	   posix_spawn_file_actions_addopen(&actions, posix.STDERR_FILENO, "/dev/null", {.RDWR}, {}) != nil {
+		os.close(w)
+		return nil
+	}
+
+	argv := [?]cstring{"/bin/ps", "-axo", "pid=,ppid=,stat=,rss=,time=,comm=", nil}
+	pid: posix.pid_t
+	spawn_err := posix.posix_spawn(&pid, "/bin/ps", &actions, nil, raw_data(argv[:]), posix.environ)
+	os.close(w)
+	if spawn_err != nil || pid <= 0 {
+		return nil
+	}
 	status: i32
 	reaped := false
 	defer {

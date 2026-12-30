@@ -25,3 +25,9 @@ rm -rf "$HOME/Applications/hw_activity_monitor.app"
 rm -f "$HOME/.local/bin/hw_activity_monitor" "$HOME/.local/bin/hw_cpu_watchdog"
 stop_app_copies
 echo "[hw_activity_monitor] uninstalled (config and logs kept)"
+# The login item is an SMAppService registration, not a plist: removing the
+# bundle does not always retire its System Settings entry. Say so, so a stale
+# switch there does not silently relaunch a deleted app.
+echo "[hw_activity_monitor] note: if hw_activity_monitor still appears under System Settings >"
+echo "[hw_activity_monitor]       General > Login Items, switch it off there (or run:"
+echo "[hw_activity_monitor]       sfltool resetbtm) to drop the leftover login item"

@@ -36,6 +36,7 @@ IPC_REQUEST_MAX_BYTES :: 64 * 1024 // room for a few thousand names
 IPC_TIMEOUT_SECONDS :: 2
 IPC_EXCHANGE_DEADLINE :: 2 * time.Second // whole exchange: request and reply
 IPC_SEND_CHUNK :: 64 * 1024
+IPC_RETRY_BACKOFF :: 60 * time.Second // ipc_ensure_started probes at most this often
 IPC_LISTEN_BACKLOG :: 16
 IPC_PATH_LIMIT :: 103 // sun_path is 104 bytes including the NUL
 IPC_MIN_HOURS :: 0.05
@@ -45,7 +46,8 @@ IPC_MAX_HOURS :: 8.0
 IPC_SO_NOSIGPIPE :: posix.Sock_Option(0x1022)
 
 IPC_JSON_OPTIONS :: json.Marshal_Options {
-	use_enum_names = true,
+	use_enum_names      = true,
+	non_finite_as_null = true,
 }
 
 Ipc_Process :: struct {
@@ -184,6 +186,8 @@ Ipc_State :: struct {
 	path:           string,
 	closed:         bool, // ipc_stop was called; ipc_ensure_started must not revive it
 	refusal_logged: bool,
+	last_retry_at:  time.Tick, // guarded by lifecycle; last failed ipc_ensure_started probe
+	has_retry:      bool,
 }
 
 // Ipc_Exchange is one connection with its total time budget.
@@ -628,6 +632,11 @@ ipc_update_snapshot :: proc(
 	allocator := runtime.heap_allocator()
 	next := ipc_build_snapshot(groups, samples, trends, tracker, config, total_percent, cpu_cores, now, now_unix, allocator, orphans)
 	sync.lock(&ipc_state.mutex)
+	if ipc_state.closed {
+		sync.unlock(&ipc_state.mutex)
+		ipc_snapshot_destroy(&next, allocator)
+		return
+	}
 	previous := ipc_state.snapshot
 	ipc_state.snapshot = next
 	ipc_state.has_snapshot = true
@@ -775,6 +784,7 @@ ipc_start_with_config :: proc(initial_config: Config, path_override := "") -> bo
 	sync.lock(&ipc_state.lifecycle)
 	defer sync.unlock(&ipc_state.lifecycle)
 	ipc_state.closed = false
+	ipc_state.has_retry = false
 	return ipc_start_locked(initial_config, path_override)
 }
 
@@ -785,7 +795,14 @@ ipc_ensure_started :: proc(config: Config, path_override := "") {
 	sync.lock(&ipc_state.lifecycle)
 	defer sync.unlock(&ipc_state.lifecycle)
 	if ipc_state.server == nil && !ipc_state.closed {
-		_ = ipc_start_locked(config, path_override)
+		if ipc_state.has_retry && time.tick_diff(ipc_state.last_retry_at, time.tick_now()) < IPC_RETRY_BACKOFF {
+			return // an overlapping daemon owns the socket; probe at most every 60s
+		}
+		ipc_state.last_retry_at = time.tick_now()
+		ipc_state.has_retry = true
+		if ipc_start_locked(config, path_override) {
+			ipc_state.has_retry = false
+		}
 	}
 }
 
@@ -1150,6 +1167,9 @@ ipc_client_exchange :: proc(request: Ipc_Request, path: string) -> (reply: []u8,
 	received := make([dynamic]u8, 0, 64 * 1024, context.temp_allocator)
 	chunk: [16 * 1024]u8
 	for {
+		if !ipc_wait(exchange, false) {
+			return nil, false // total deadline: a slow-dribbling peer cannot reset it per-recv
+		}
 		n := posix.recv(fd, &chunk[0], c.size_t(len(chunk)), {})
 		if n < 0 && posix.errno() == .EINTR {
 			continue

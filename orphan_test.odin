@@ -52,14 +52,112 @@ test_orphan_stopped_detect_filters_and_alert_cooldown :: proc(t: ^testing.T) {
 	testing.expect(t, !due)
 	_, due = tracker_evaluate_orphaned_stopped(&tracker, summary, tick_at(60), policy)
 	testing.expect(t, due)
-	policy.orphan_stopped_memory_bytes = 0
-	_, due = tracker_evaluate_orphaned_stopped(&tracker, summary, tick_at(61), policy)
-	testing.expect(t, !due && !tracker.orphan_alerted)
-	policy.orphan_stopped_count = summary.count
+	// Oscillating around the memory threshold keeps the cooldown.
+	dipped := summary
+	dipped.total_memory_bytes = 69
+	_, due = tracker_evaluate_orphaned_stopped(&tracker, dipped, tick_at(61), policy)
+	testing.expect(t, !due && tracker.orphan_alerted)
 	_, due = tracker_evaluate_orphaned_stopped(&tracker, summary, tick_at(62), policy)
-	testing.expect(t, due)
+	testing.expect(t, !due, "a dip must not bypass the cooldown")
+	// No orphans left ends the episode, so the next one alerts at once.
 	_, due = tracker_evaluate_orphaned_stopped(&tracker, {}, tick_at(63), policy)
 	testing.expect(t, !due && !tracker.orphan_alerted)
+	policy.orphan_stopped_memory_bytes = 0
+	policy.orphan_stopped_count = summary.count
+	_, due = tracker_evaluate_orphaned_stopped(&tracker, summary, tick_at(64), policy)
+	testing.expect(t, due)
+}
+
+@(test)
+test_orphan_tracker_measures_time_stopped :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tracker: Orphan_Tracker
+	defer orphan_tracker_destroy(&tracker)
+	now := i64(100_000)
+	samples := []Process_Sample{
+		{pid = 20, ppid = 1, state = .Stopped, start_unix = now - 7200, name = "job", memory_bytes = 10},
+	}
+	detect :: proc(samples: []Process_Sample, now: i64, tracker: ^Orphan_Tracker) -> Orphan_Stopped_Summary {
+		return orphan_stopped_detect(samples, now, 900, nil, context.temp_allocator, tracker)
+	}
+	testing.expect_value(t, detect(samples, now, nil).count, 1) // single scan: launch age
+	testing.expect_value(t, detect(samples, now, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 10, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 899, &tracker).count, 0)
+	summary := detect(samples, now + 900, &tracker)
+	testing.expect_value(t, summary.count, 1)
+	testing.expect_value(t, summary.oldest_age_seconds, i64(900))
+
+	samples[0].state = .Running
+	testing.expect_value(t, detect(samples, now + 910, &tracker).count, 0)
+	testing.expect_value(t, len(tracker.stopped_since), 0)
+	samples[0].state = .Stopped
+	testing.expect_value(t, detect(samples, now + 920, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 1819, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 1820, &tracker).count, 1)
+
+	samples[0].start_unix = now + 1821 // the pid was reused
+	testing.expect_value(t, detect(samples, now + 1830, &tracker).count, 0)
+	testing.expect_value(t, len(tracker.stopped_since), 1)
+	testing.expect_value(t, detect(nil, now + 1840, &tracker).count, 0)
+	testing.expect_value(t, len(tracker.stopped_since), 0)
+}
+
+@(test)
+test_orphan_excludes_apps_and_system :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	excluded := [?]string{
+		"",
+		"/Applications/Ghostty.app/Contents/MacOS/ghostty",
+		"/System/Library/CoreServices/Finder",
+		"/usr/libexec/secd",
+		"/Library/Apple/System/Library/tool",
+	}
+	tracker: Orphan_Tracker
+	defer orphan_tracker_destroy(&tracker)
+	for path in excluded {
+		testing.expectf(t, orphan_is_excluded_path(path), "%q should be excluded", path)
+		samples := []Process_Sample{
+			{pid = 30, ppid = 1, state = .Stopped, start_unix = 100, name = "job", is_app_or_system = orphan_is_excluded_path(path)},
+		}
+		testing.expect_value(t, orphan_stopped_detect(samples, 1000, 0, nil, context.temp_allocator).count, 0)
+		testing.expect_value(t, orphan_stopped_detect(samples, 1000, 0, nil, context.temp_allocator, &tracker).count, 0)
+	}
+	testing.expect_value(t, len(tracker.stopped_since), 0)
+	included := [?]string{"/bin/sleep", "/opt/homebrew/bin/node", "/Users/me/System/tool"}
+	for path in included {
+		testing.expectf(t, !orphan_is_excluded_path(path), "%q should not be excluded", path)
+	}
+}
+
+@(test)
+test_orphan_filter_killed :: proc(t: ^testing.T) {
+	samples := []Process_Sample{{pid = 1}, {pid = 40}, {pid = 41}, {pid = 42}}
+	processes := []Orphan_Stopped_Process{
+		{pid = 40, memory_bytes = 100, age_seconds = 5000},
+		{pid = 41, memory_bytes = 20, age_seconds = 1000},
+		{pid = 42, memory_bytes = 3, age_seconds = 2000},
+	}
+	orphans := Orphan_Stopped_Summary{count = 3, total_memory_bytes = 123, oldest_age_seconds = 5000, processes = processes}
+
+	kept, left := orphan_filter_killed(samples, orphans, {40}, context.allocator)
+	defer delete(kept)
+	defer delete(left.processes)
+	testing.expect_value(t, len(kept), 3)
+	for s in kept do testing.expect(t, s.pid != 40)
+	testing.expect_value(t, left.count, 2)
+	testing.expect_value(t, len(left.processes), 2)
+	for p in left.processes do testing.expect(t, p.pid != 40)
+	testing.expect_value(t, left.total_memory_bytes, u64(23))
+	testing.expect_value(t, left.oldest_age_seconds, i64(2000))
+
+	rest, none := orphan_filter_killed(samples, orphans, {40, 41, 42}, context.allocator)
+	defer delete(rest)
+	defer delete(none.processes)
+	testing.expect_value(t, len(rest), 1)
+	testing.expect_value(t, none.count, 0)
+	testing.expect_value(t, none.total_memory_bytes, u64(0))
+	testing.expect_value(t, none.oldest_age_seconds, i64(0))
 }
 
 @(test)
@@ -173,6 +271,13 @@ trap - EXIT`
 		}
 		if !testing.expect(t, targets[i].start_unix > 0) do return
 	}
+	// A tracker that never saw the process stopped must block the kill.
+	untracked: Orphan_Tracker
+	defer orphan_tracker_destroy(&untracked)
+	blocked := orphan_stopped_reap(targets[:], now, 0, 0, DEFAULT_SAFELIST[:], context.temp_allocator, &untracked)
+	testing.expect_value(t, blocked.killed, 0)
+	testing.expect_value(t, blocked.skipped, 3)
+
 	result := orphan_stopped_reap(targets[:], now, 0, 0, DEFAULT_SAFELIST[:])
 	defer orphan_reap_result_destroy(&result)
 	testing.expect_value(t, result.killed, 1)

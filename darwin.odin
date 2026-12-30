@@ -30,12 +30,10 @@ Rect :: struct {origin: Point, size: Size}
 foreign import objc "system:objc"
 foreign objc {
 	objc_getClass          :: proc "c" (name: cstring) -> Id ---
-	objc_getProtocol       :: proc "c" (name: cstring) -> Id ---
 	sel_registerName       :: proc "c" (name: cstring) -> Sel ---
 	objc_allocateClassPair :: proc "c" (superclass: Id, name: cstring, extra: uint) -> Id ---
 	objc_registerClassPair :: proc "c" (cls: Id) ---
 	class_addMethod        :: proc "c" (cls: Id, name: Sel, imp: rawptr, types: cstring) -> bool ---
-	class_addProtocol      :: proc "c" (cls: Id, protocol: Id) -> bool ---
 }
 
 objc_send_address: rawptr

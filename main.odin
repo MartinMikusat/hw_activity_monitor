@@ -22,6 +22,7 @@ Monitor_State :: struct {
 	log:                  Log,
 	sampler:              Sampler,
 	tracker:              Tracker,
+	orphan_tracker:       Orphan_Tracker,
 	history:              History,
 	rollup:               Rollup,
 	rollup_path:          string,
@@ -29,18 +30,26 @@ Monitor_State :: struct {
 	has_last_tick:        bool,
 	last_rollup_ui_min:   i64,
 	has_posted_ui:        bool,
+	applied_config_gen:   u64,
 	display:              Ui_Display_State,
 	_pad_rollup:          [128]u8,
 	rollup_mutex:         sync.Mutex,
 	_pad_config:          [128]u8,
 	mutex:                sync.Mutex,
 	pending:              Config,
+	pending_gen:          u64,
 	has_pending:          bool,
 	reap_orphans_pending: bool,
+	reap_orphan_targets:  [dynamic]Orphan_Stopped_Process,
+	stopping:             bool,
+	worker_running:       bool,
 	wake_cond:            sync.Cond,
+	stopped_cond:         sync.Cond,
 }
 
 monitor: Monitor_State
+active_config_path: string
+monitor_config_gen: u64
 
 // policy_from_config maps the user config onto the rule engine's policy.
 policy_from_config :: proc(config: Config) -> Policy {
@@ -61,39 +70,94 @@ policy_from_config :: proc(config: Config) -> Policy {
 // at the start of its next tick, so the main thread never blocks on a scan and
 // the accumulated history survives the change.
 monitor_request_config :: proc(config: Config) {
+	gen := sync.atomic_add(&monitor_config_gen, 1) + 1
 	sync.lock(&monitor.mutex)
 	monitor.pending = config
+	monitor.pending_gen = gen
 	monitor.has_pending = true
 	sync.cond_signal(&monitor.wake_cond)
 	sync.unlock(&monitor.mutex)
 }
 
 // monitor_request_reap_orphaned_stopped triggers one verified manual cleanup
-// of orphaned stopped (T-state) processes on the worker thread and wakes it
-// immediately so the UI refreshes right away without blocking AppKit.
-monitor_request_reap_orphaned_stopped :: proc() {
+// of the exact displayed orphaned stopped (T-state) processes on the worker
+// thread and wakes it immediately without blocking AppKit.
+monitor_request_reap_orphaned_stopped :: proc(targets: []Orphan_Stopped_Process = nil) {
 	sync.lock(&monitor.mutex)
-	monitor.reap_orphans_pending = true
-	sync.cond_signal(&monitor.wake_cond)
+	for entry in monitor.reap_orphan_targets {
+		delete(entry.name)
+		delete(entry.detail)
+	}
+	clear(&monitor.reap_orphan_targets)
+	for entry in targets {
+		append(&monitor.reap_orphan_targets, Orphan_Stopped_Process{
+			pid          = entry.pid,
+			ppid         = entry.ppid,
+			name         = strings.clone(entry.name),
+			detail       = strings.clone(entry.detail),
+			memory_bytes = entry.memory_bytes,
+			start_unix   = entry.start_unix,
+			age_seconds  = entry.age_seconds,
+		})
+	}
+	monitor.reap_orphans_pending = len(monitor.reap_orphan_targets) > 0
+	if monitor.reap_orphans_pending {
+		sync.cond_signal(&monitor.wake_cond)
+	}
 	sync.unlock(&monitor.mutex)
 }
 
 @(private="file")
-monitor_take_reap_request :: proc() -> bool {
+monitor_take_reap_request :: proc(allocator := context.temp_allocator) -> (targets: []Orphan_Stopped_Process, requested: bool) {
 	sync.lock(&monitor.mutex)
 	defer sync.unlock(&monitor.mutex)
 	if !monitor.reap_orphans_pending {
-		return false
+		return nil, false
 	}
 	monitor.reap_orphans_pending = false
-	return true
+	out := make([]Orphan_Stopped_Process, len(monitor.reap_orphan_targets), allocator)
+	for entry, idx in monitor.reap_orphan_targets {
+		out[idx] = Orphan_Stopped_Process{
+			pid          = entry.pid,
+			ppid         = entry.ppid,
+			name         = strings.clone(entry.name, allocator),
+			detail       = strings.clone(entry.detail, allocator),
+			memory_bytes = entry.memory_bytes,
+			start_unix   = entry.start_unix,
+			age_seconds  = entry.age_seconds,
+		}
+		delete(entry.name)
+		delete(entry.detail)
+	}
+	clear(&monitor.reap_orphan_targets)
+	return out, len(out) > 0
+}
+
+// monitor_stop_worker signals the sampling loop to stop and waits briefly for
+// any in-flight tick to finish before IPC shutdown and final rollup flush.
+monitor_stop_worker :: proc() {
+	sync.lock(&monitor.mutex)
+	monitor.stopping = true
+	sync.cond_signal(&monitor.wake_cond)
+	deadline := time.tick_now()
+	for monitor.worker_running && time.tick_since(deadline) < 2 * time.Second {
+		_ = sync.cond_wait_with_timeout(&monitor.stopped_cond, &monitor.mutex, 200 * time.Millisecond)
+	}
+	sync.unlock(&monitor.mutex)
+}
+
+@(private="file")
+monitor_is_stopping :: proc() -> bool {
+	sync.lock(&monitor.mutex)
+	defer sync.unlock(&monitor.mutex)
+	return monitor.stopping
 }
 
 @(private="file")
 monitor_sleep_or_wake :: proc(interval_seconds: f64) {
 	dur := time.Duration(max(0.1, interval_seconds) * f64(time.Second))
 	sync.lock(&monitor.mutex)
-	if !monitor.has_pending && !monitor.reap_orphans_pending {
+	if !monitor.stopping && !monitor.has_pending && !monitor.reap_orphans_pending {
 		_ = sync.cond_wait_with_timeout(&monitor.wake_cond, &monitor.mutex, dur)
 	}
 	sync.unlock(&monitor.mutex)
@@ -108,10 +172,12 @@ monitor_apply_pending_config :: proc() {
 		return
 	}
 	staged := monitor.pending
+	staged_gen := monitor.pending_gen
 	monitor.has_pending = false
 	sync.unlock(&monitor.mutex)
 
 	monitor.config = staged
+	monitor.applied_config_gen = staged_gen
 	monitor.policy = policy_from_config(staged)
 	monitor.history.window = time.Duration(staged.window_seconds * f64(time.Second))
 	log_event(monitor.log, "settings_saved", fmt.tprintf(
@@ -214,6 +280,7 @@ main :: proc() {
 	if path == "" {
 		path = config_path()
 	}
+	active_config_path = path
 	config_load(&config, path)
 	config_validate(&config)
 
@@ -319,7 +386,16 @@ run_app :: proc(config: Config) {
 // receives finished snapshots, so its animations never wait on a scan.
 monitor_worker :: proc(_: ^thread.Thread) {
 	context = runtime.default_context()
-	for {
+	sync.lock(&monitor.mutex)
+	monitor.worker_running = true
+	sync.unlock(&monitor.mutex)
+	defer {
+		sync.lock(&monitor.mutex)
+		monitor.worker_running = false
+		sync.cond_broadcast(&monitor.stopped_cond)
+		sync.unlock(&monitor.mutex)
+	}
+	for !monitor_is_stopping() {
 		interval := monitor_tick()
 		monitor_sleep_or_wake(interval)
 	}
@@ -328,7 +404,16 @@ monitor_worker :: proc(_: ^thread.Thread) {
 // run_headless keeps alerting without a status item; used only when the UI
 // cannot start.
 run_headless :: proc() {
-	for {
+	sync.lock(&monitor.mutex)
+	monitor.worker_running = true
+	sync.unlock(&monitor.mutex)
+	defer {
+		sync.lock(&monitor.mutex)
+		monitor.worker_running = false
+		sync.cond_broadcast(&monitor.stopped_cond)
+		sync.unlock(&monitor.mutex)
+	}
+	for !monitor_is_stopping() {
 		interval := monitor_tick()
 		monitor_sleep_or_wake(interval)
 	}
@@ -370,68 +455,47 @@ monitor_tick :: proc() -> f64 {
 	trends := history_trends(&monitor.history, groups)
 
 	now_unix := time.time_to_unix(time.now())
-	manual_reap := monitor_take_reap_request()
+	manual_targets, manual_reap := monitor_take_reap_request(context.temp_allocator)
 	orphans := orphan_stopped_detect(
 		samples,
 		now_unix,
 		monitor.config.orphan_stopped_grace_seconds,
 		monitor.config.safelist,
 		context.temp_allocator,
+		&monitor.orphan_tracker,
 	)
 
-	if manual_reap && orphans.count > 0 {
-		reap := orphan_stopped_reap(
-			orphans.processes,
-			now_unix,
-			monitor.config.orphan_stopped_grace_seconds,
-			0, // manual click cleans all verified orphaned frozen processes
-			monitor.config.safelist,
-			context.temp_allocator,
-		)
-		monitor_log_orphan_reap("manual", reap)
-		if reap.killed > 0 {
-			time.sleep(50 * time.Millisecond)
-			if refreshed, ok := sampler_scan_checked(&monitor.sampler); ok {
-				samples = refreshed
-				groups = group_samples(samples)
-				now_unix = time.time_to_unix(time.now())
-				orphans = orphan_stopped_detect(
-					samples,
-					now_unix,
-					monitor.config.orphan_stopped_grace_seconds,
-					monitor.config.safelist,
-					context.temp_allocator,
-				)
-			}
-		}
+	reap_trigger := ""
+	reap_targets: []Orphan_Stopped_Process
+	reap_min_bytes: u64
+	if manual_reap && len(manual_targets) > 0 {
+		reap_trigger = "manual"
+		reap_targets = manual_targets
+		reap_min_bytes = 0
 	} else if monitor.config.orphan_stopped_auto_reap && orphans.count > 0 {
 		auto_threshold := u64(monitor.config.orphan_stopped_auto_reap_memory_mb * f64(1 << 20))
 		if orphans.total_memory_bytes >= auto_threshold {
-			min_proc := u64(monitor.config.orphan_stopped_min_process_mb * f64(1 << 20))
-			reap := orphan_stopped_reap(
-				orphans.processes,
-				now_unix,
-				monitor.config.orphan_stopped_grace_seconds,
-				min_proc,
-				monitor.config.safelist,
-				context.temp_allocator,
-			)
-			if reap.killed > 0 {
-				monitor_log_orphan_reap("auto_reap", reap)
-				time.sleep(50 * time.Millisecond)
-				if refreshed, ok := sampler_scan_checked(&monitor.sampler); ok {
-					samples = refreshed
-					groups = group_samples(samples)
-					now_unix = time.time_to_unix(time.now())
-					orphans = orphan_stopped_detect(
-						samples,
-						now_unix,
-						monitor.config.orphan_stopped_grace_seconds,
-						monitor.config.safelist,
-						context.temp_allocator,
-					)
-				}
-			}
+			reap_trigger = "auto_reap"
+			reap_targets = orphans.processes
+			reap_min_bytes = u64(monitor.config.orphan_stopped_min_process_mb * f64(1 << 20))
+		}
+	}
+	if reap_trigger != "" {
+		reap := orphan_stopped_reap(
+			reap_targets,
+			now_unix,
+			monitor.config.orphan_stopped_grace_seconds,
+			reap_min_bytes,
+			monitor.config.safelist,
+			context.temp_allocator,
+			&monitor.orphan_tracker,
+		)
+		if reap.killed > 0 || (reap_trigger == "manual" && reap.skipped > 0) {
+			monitor_log_orphan_reap(reap_trigger, reap)
+		}
+		if reap.killed > 0 {
+			samples, orphans = orphan_filter_killed(samples, orphans, reap.pids, context.temp_allocator)
+			groups = group_samples(samples)
 		}
 	}
 
@@ -504,6 +568,7 @@ monitor_tick :: proc() -> f64 {
 			total_percent = total_percent,
 			process_count = len(samples),
 			config        = monitor.config,
+			config_gen    = monitor.applied_config_gen,
 			display       = &monitor.display,
 			now           = now,
 		},

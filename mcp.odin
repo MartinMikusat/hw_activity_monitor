@@ -62,33 +62,62 @@ mcp_limit :: proc(o: json.Object, key: string, fallback, upper: int) -> int {
 	return int(clamp(mcp_num(o, key, f64(fallback)), 1, f64(upper)))
 }
 
+// Static mirror of the MCP_TOOLS input schemas: validation needs no parse,
+// no allocation, and no process-lifetime cache to leak.
+Mcp_Arg_Type :: enum {
+	String,
+	Integer,
+	Number,
+	Boolean,
+}
+
+Mcp_Arg_Spec :: struct {
+	name:    string,
+	arg_type: Mcp_Arg_Type,
+	choices: []string,
+}
+
+Mcp_Tool_Spec :: struct {
+	name: string,
+	args: []Mcp_Arg_Spec,
+}
+
+MCP_TOOL_SPECS := []Mcp_Tool_Spec{
+	{"activity_current", {{"limit", .Integer, nil}, {"sort", .String, {"urgency", "cpu", "memory", "gpu", "disk_write", "window_cpu", "window_memory_growth"}}, {"name", .String, nil}, {"pid", .Integer, nil}, {"include_processes", .Boolean, nil}, {"process_limit", .Integer, nil}, {"include_safelisted", .Boolean, nil}, {"min_cpu_percent", .Number, nil}, {"min_memory_mb", .Number, nil}}},
+	{"activity_history", {{"hours", .Number, nil}, {"limit", .Integer, nil}, {"sort", .String, {"urgency", "cpu_seconds", "cpu_peak", "cpu_avg", "memory_peak", "memory_avg", "disk_write"}}, {"name", .String, nil}, {"active_only", .Boolean, nil}, {"exited_only", .Boolean, nil}, {"include_buckets", .Boolean, nil}}},
+	{"activity_alerts", {{"limit", .Integer, nil}, {"alerts_only", .Boolean, nil}, {"event", .String, nil}, {"kind", .String, {"cpu", "memory", "disk_write", "orphaned_stopped"}}, {"name", .String, nil}, {"since_hours", .Number, nil}}},
+	{"activity_process", {{"name", .String, nil}, {"pid", .Integer, nil}, {"hours", .Number, nil}, {"include_buckets", .Boolean, nil}, {"alert_limit", .Integer, nil}}},
+	{"activity_config", nil},
+}
+
 mcp_validate :: proc(tool: string, args: json.Object) -> string {
-	spec, err := json.parse(MCP_TOOLS, .JSON, true)
-	if err != nil do return "Invalid tool catalog"
-	defer json.destroy_value(spec)
-	for entry in spec.(json.Object)["tools"].(json.Array) {
-		obj := entry.(json.Object)
-		if mcp_str(obj, "name") != tool do continue
-		props := obj["inputSchema"].(json.Object)["properties"].(json.Object)
+	for tool_spec in MCP_TOOL_SPECS {
+		if tool_spec.name != tool do continue
 		for key, v in args {
-			prop, found := props[key].(json.Object)
-			if !found do return fmt.tprintf("Unknown argument %s", key)
+			spec: ^Mcp_Arg_Spec
+			for &candidate in tool_spec.args {
+				if candidate.name == key {
+					spec = &candidate
+					break
+				}
+			}
+			if spec == nil do return fmt.tprintf("Unknown argument %s", key)
 			valid := false
 			#partial switch x in v {
 			case string:
-				valid = mcp_str(prop, "type") == "string"
-				if choices, ok := prop["enum"].(json.Array); ok {
+				valid = spec.arg_type == .String
+				if spec.choices != nil {
 					valid = false
-					for choice in choices {
-						if choice.(string) == x do valid = true
+					for choice in spec.choices {
+						if choice == x do valid = true
 					}
 				}
 			case bool:
-				valid = mcp_str(prop, "type") == "boolean"
+				valid = spec.arg_type == .Boolean
 			case i64:
-				valid = mcp_str(prop, "type") == "integer" || mcp_str(prop, "type") == "number"
+				valid = spec.arg_type == .Integer || spec.arg_type == .Number
 			case f64:
-				valid = mcp_str(prop, "type") == "number"
+				valid = spec.arg_type == .Number
 			}
 			if !valid do return fmt.tprintf("Invalid argument %s", key)
 		}
@@ -826,7 +855,10 @@ mcp_history :: proc(
 		activity = "exited"
 	}
 	row_limit := 0 if investigate else mcp_limit(args, "limit", 25, 200)
-	bucket_limit := -1 if investigate || query != "" else 5
+	// Cap bucketed groups even for a name/investigate query: limit=200 with
+	// buckets for every match would build a multi-MB reply past the IPC deadline.
+	bucket_limit := 0
+	if buckets do bucket_limit = 20 if (investigate || query != "") else 5
 	name_list := make([dynamic]string, 0, len(names))
 	for wanted in names do append(&name_list, wanted)
 	data: Ipc_Rollup_Data
@@ -886,7 +918,7 @@ mcp_history :: proc(
 			disk_write_mb         = f64(g.disk_write_bytes) / MCP_MB,
 			disk_write_peak_bps   = g.disk_write_peak_bps,
 		}
-		if buckets && (investigate || query != "" || i < 5) {
+		if buckets && i < bucket_limit {
 			points: [dynamic]Mcp_Rollup_Bucket_Out
 			for b in g.buckets {
 				append(&points, Mcp_Rollup_Bucket_Out{
@@ -926,6 +958,49 @@ mcp_history :: proc(
 // cutoff by more than the skew, which tolerates small clock corrections.
 MCP_ALERT_STALE_LIMIT :: 3
 MCP_ALERT_SKEW_SECONDS :: i64(60)
+MCP_ALERT_TAIL_BYTES :: 2 << 20 // bounded tail read; the log on disk may be tens of MB
+
+// mcp_read_log_tail reads at most the last MCP_ALERT_TAIL_BYTES of the
+// append-only log, dropping the first partial line when the window starts
+// mid-line. The result is owned by allocator.
+mcp_read_log_tail :: proc(path: string, allocator := context.allocator) -> ([]u8, bool) {
+	info, stat_err := os.stat(path, context.temp_allocator)
+	if stat_err != nil do return nil, false
+	offset: i64
+	if info.size > MCP_ALERT_TAIL_BYTES do offset = info.size - MCP_ALERT_TAIL_BYTES
+	file, open_err := os.open(path, {.Read})
+	if open_err != nil do return nil, false
+	defer os.close(file)
+	if offset > 0 {
+		if _, seek_err := os.seek(file, offset, .Start); seek_err != nil do return nil, false
+	}
+	buf := make([]u8, int(info.size - offset), allocator)
+	read_n := 0
+	for read_n < len(buf) {
+		n, read_err := os.read(file, buf[read_n:])
+		if read_err != nil || n == 0 do break
+		read_n += n
+	}
+	buf = buf[:read_n]
+	if offset > 0 {
+		newline := -1
+		for b, index in buf[:read_n] {
+			if b == '\n' {
+				newline = index
+				break
+			}
+		}
+		if newline < 0 {
+			delete(buf, allocator)
+			return nil, true // the whole window is one partial line
+		}
+		trimmed := make([]u8, len(buf) - newline - 1, allocator)
+		copy(trimmed, buf[newline + 1:])
+		delete(buf, allocator)
+		buf = trimmed
+	}
+	return buf, true
+}
 
 Mcp_Alerts_Reply :: struct {
 	log_path:       string,
@@ -952,7 +1027,7 @@ mcp_alerts :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool 
 		cutoff = mcp_iso(cutoff_unix)
 		stale_cutoff = mcp_iso(max(0, cutoff_unix-MCP_ALERT_SKEW_SECONDS))
 	}
-	raw, err := os.read_entire_file(path, context.allocator)
+	raw, read_ok := mcp_read_log_tail(path, context.temp_allocator)
 	events := make([dynamic]json.Value, 0, limit)
 	defer for e in events do json.destroy_value(e)
 	total := 0
@@ -981,7 +1056,7 @@ mcp_alerts :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool 
 	}
 	return mcp_json(Mcp_Alerts_Reply{
 		log_path       = path,
-		exists         = err == nil || os.exists(path),
+		exists         = read_ok || os.exists(path),
 		total_matching = total,
 		returned       = len(events),
 		events         = events[:],

@@ -3,7 +3,9 @@
 
 package activity_monitor
 
+import "core:encoding/json"
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -447,4 +449,33 @@ test_ipc_start_respects_lock_and_retries :: proc(t: ^testing.T) {
 	ipc_stop()
 	ipc_ensure_started(config, path)
 	testing.expect(t, !os.exists(path), "a stopped server is not revived")
+}
+
+@(test)
+test_ipc_json_options_encode_non_finite_as_null :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	snap := Ipc_Snapshot{total_cpu_percent = math.nan_f64(), cpu_cores = 8}
+	data, err := json.marshal(snap, IPC_JSON_OPTIONS, context.temp_allocator)
+	testing.expect(t, err == nil, "IPC JSON must marshal a NaN snapshot")
+	testing.expect(t, strings.contains(string(data), `"total_cpu_percent":null`), "NaN must encode as null, never NaN")
+	testing.expect(t, !strings.contains(string(data), "NaN"), "non-finite values must not break IPC JSON")
+}
+
+@(test)
+test_ipc_update_snapshot_after_stop_does_not_publish :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	path := fmt.tprintf("/tmp/hw_am_poststop_%d.sock", os.get_pid())
+	defer _ = os.remove(fmt.tprintf("%s.lock", path))
+	if !testing.expect(t, ipc_start(path), "the server must start") {
+		return
+	}
+	input := ipc_test_input()
+	now := tick_at(1000)
+	ipc_update_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, now, IPC_TEST_NOW_UNIX, input.orphans)
+	ipc_stop()
+	testing.expect(t, !ipc_state.has_snapshot, "stop drops the cached snapshot")
+	// After ipc_stop a tick must destroy the fresh snapshot instead of
+	// publishing a leaked one nobody will ever free.
+	ipc_update_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, now, IPC_TEST_NOW_UNIX, input.orphans)
+	testing.expect(t, !ipc_state.has_snapshot, "a post-stop snapshot must not be published")
 }

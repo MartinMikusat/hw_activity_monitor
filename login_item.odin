@@ -15,7 +15,11 @@ login_item_register :: proc(enabled: bool) {
 	if executable_err != nil || update_bundle_path(executable) == "" {
 		return
 	}
-	if os.get_env("XPC_SERVICE_NAME", context.temp_allocator) == LAUNCH_AGENT_LABEL {
+	// Only registration is skipped under a LaunchAgent: launchd already starts
+	// this copy, and a login item would start a second one. Unregistering must
+	// still run, or `launch_at_login = false` could never remove an entry
+	// registered by an earlier run.
+	if enabled && os.get_env("XPC_SERVICE_NAME", context.temp_allocator) == LAUNCH_AGENT_LABEL {
 		return
 	}
 	service_class := objc_getClass("SMAppService")

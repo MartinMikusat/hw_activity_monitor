@@ -39,8 +39,9 @@ Process_Sample :: struct {
 	ppid:           i32,
 	state:          Process_State,
 	start_unix:     i64,
+	is_app_or_system: bool, // app bundle or system executable; never treated as a frozen orphan
 	name:           string,
-	detail:         string, // what it runs (script, helper role, working directory); empty when the name says it
+	detail:        string, // what it runs (script, helper role, working directory); empty when the name says it
 	cpu_fraction:   f64, // fraction of one core; exceeds 1.0 for multithreaded work
 	gpu_fraction:   f64, // fraction of the GPU since the last scan; can exceed 1.0 with concurrent queues
 	memory_bytes:   u64, // physical footprint, the number Activity Monitor calls "Memory"
@@ -152,17 +153,21 @@ Tracker :: struct {
 }
 
 // Detection has already applied the age threshold. All qualifying processes
-// share one cooldown, independent of the per-name resource episodes.
+// share one cooldown, independent of the per-name resource episodes. Only an
+// empty summary resets it: dipping below a threshold must not allow a repeat.
 tracker_evaluate_orphaned_stopped :: proc(
 	tracker: ^Tracker,
 	summary: Orphan_Stopped_Summary,
 	now: time.Tick,
 	policy: Policy,
 ) -> (alert: Alert, due: bool) {
+	if summary.count == 0 {
+		tracker.orphan_alerted = false
+		return {}, false
+	}
 	memory_due := policy.orphan_stopped_memory_bytes > 0 && summary.total_memory_bytes >= policy.orphan_stopped_memory_bytes
 	count_due := policy.orphan_stopped_count > 0 && summary.count >= policy.orphan_stopped_count
-	if summary.count <= 0 || (!memory_due && !count_due) {
-		tracker.orphan_alerted = false
+	if !memory_due && !count_due {
 		return {}, false
 	}
 	if tracker.orphan_alerted && time.tick_diff(tracker.orphan_alerted_at, now) < policy.cooldown {

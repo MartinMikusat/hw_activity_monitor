@@ -625,3 +625,67 @@ test_mcp_alerts_stop_after_stale_events :: proc(t: ^testing.T) {
 	testing.expect(t, !is_err, "activity_alerts should succeed")
 	testing.expect_value(t, v.(json.Object)["total_matching"].(i64), i64(2))
 }
+
+@(test)
+test_mcp_read_log_tail_is_bounded_and_line_aligned :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	log_file := fmt.tprintf("/tmp/hw_am_mcp_tail_%d.jsonl", os.get_pid())
+	defer _ = os.remove(log_file)
+	b := strings.builder_make(context.temp_allocator)
+	for _ in 0 ..< 30000 {
+		strings.write_string(&b, "{\"time\":\"2020-01-01T00:00:00Z\",\"event\":\"alert\",\"kind\":\"cpu\",\"name\":\"filler\"}\n")
+	}
+	strings.write_string(&b, "{\"time\":\"2020-01-01T00:00:00Z\",\"event\":\"alert\",\"kind\":\"cpu\",\"name\":\"tail_marker\"}\n")
+	if !testing.expect(t, os.write_entire_file(log_file, transmute([]byte)strings.to_string(b)) == nil, "the tail log must save") {
+		return
+	}
+	tail, ok := mcp_read_log_tail(log_file, context.temp_allocator)
+	if !testing.expect(t, ok, "the tail read must succeed") || !testing.expect(t, len(tail) > 0, "the tail must not be empty") {
+		return
+	}
+	testing.expect(t, len(tail) <= MCP_ALERT_TAIL_BYTES, "the tail read must be bounded")
+	testing.expect_value(t, tail[0], u8('{'))
+	testing.expect(t, strings.contains(string(tail), "tail_marker"), "the newest line must survive the tail read")
+
+	ctx := Mcp_Context{log_path_override = log_file}
+	v, is_err := mcp_test_call_tool(t, &ctx, "activity_alerts", `{}`)
+	defer json.destroy_value(v)
+	testing.expect(t, !is_err, "bounded activity_alerts should succeed")
+	alerts := v.(json.Object)
+	testing.expect(t, alerts["total_matching"].(i64) < i64(30001), "alerts must scan only the bounded tail")
+	events := alerts["events"].(json.Array)
+	if testing.expect_value(t, len(events), 50) {
+		testing.expect_value(t, events[0].(json.Object)["name"].(string), "tail_marker")
+	}
+}
+
+@(test)
+test_mcp_activity_history_name_query_caps_buckets_at_twenty :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	groups := make([]Ipc_Rollup_Group, 25, context.temp_allocator)
+	for i in 0 ..< 25 {
+		buckets := make([]Ipc_Rollup_Bucket, 1, context.temp_allocator)
+		buckets[0] = {minute = 1_700_000_040, samples = 12, cpu_avg = 50, cpu_peak = 60}
+		groups[i] = {
+			rank       = i + 1,
+			name       = fmt.tprintf("grp%d", i),
+			buckets    = buckets,
+			urgency    = f64(25 - i),
+			cpu_seconds = f64(25 - i),
+		}
+	}
+	rollup := Ipc_Rollup_Data{now_unix = mcp_now(), window_hours = 8, total_groups = 25, active_groups = 25, groups = groups}
+	ctx := Mcp_Context{mock_rollup = &rollup}
+	v, is_err := mcp_test_call_tool(t, &ctx, "activity_history", `{"name":"grp","include_buckets":true,"limit":200}`)
+	defer json.destroy_value(v)
+	if !testing.expect(t, !is_err, "named history with buckets should succeed") {
+		return
+	}
+	rows := v.(json.Object)["groups"].(json.Array)
+	testing.expect_value(t, len(rows), 25)
+	with_buckets := 0
+	for row in rows {
+		if _, has := row.(json.Object)["buckets"]; has do with_buckets += 1
+	}
+	testing.expect_value(t, with_buckets, 20)
+}

@@ -58,24 +58,66 @@ orphan_reap_result_destroy :: proc(res: ^Orphan_Reap_Result, allocator := contex
 	res^ = {}
 }
 
-// Age measures time since launch. BSDINFO does not say when the process stopped.
+// One process incarnation: a reused pid has a different start time.
+Orphan_Key :: struct {
+	pid:        i32,
+	start_unix: i64,
+}
+
+// When each stopped orphan was first seen stopped, in unix seconds.
+Orphan_Tracker :: struct {
+	stopped_since: map[Orphan_Key]i64,
+}
+
+orphan_tracker_destroy :: proc(tracker: ^Orphan_Tracker) {
+	delete(tracker.stopped_since)
+	tracker^ = {}
+}
+
+// launchd is the normal parent of GUI apps and system jobs, so ppid 1 does not
+// make them orphans. An unknown path is excluded too.
+orphan_is_excluded_path :: proc(full_path: string) -> bool {
+	return full_path == "" ||
+	       strings.contains(full_path, ".app/Contents/MacOS/") ||
+	       strings.has_prefix(full_path, "/System/") ||
+	       strings.has_prefix(full_path, "/usr/libexec/") ||
+	       strings.has_prefix(full_path, "/Library/Apple/")
+}
+
+// BSDINFO does not say when a process stopped, so the tracker measures age from
+// the first scan that saw it stopped. Without a tracker (a single offline scan)
+// age falls back to time since launch.
 orphan_stopped_detect :: proc(
 	samples: []Process_Sample,
 	now_unix: i64,
 	grace_seconds: f64,
 	safelist: []string,
 	allocator := context.allocator,
+	tracker: ^Orphan_Tracker = nil,
 ) -> Orphan_Stopped_Summary {
 	grace := i64(max(0.0, grace_seconds))
 	matches := make([dynamic]Orphan_Stopped_Process, 0, 0, context.temp_allocator)
 	defer delete(matches)
+	seen_stopped := make(map[Orphan_Key]struct{}, context.temp_allocator)
+	defer delete(seen_stopped)
 	summary: Orphan_Stopped_Summary
 	for s in samples {
-		if s.state != .Stopped || s.ppid != 1 || s.start_unix <= 0 {
+		if s.state != .Stopped || s.ppid != 1 || s.start_unix <= 0 || s.is_app_or_system ||
+		   policy_safelisted(s.name, safelist) {
 			continue
 		}
 		age := now_unix - s.start_unix
-		if age < grace || policy_safelisted(s.name, safelist) {
+		if tracker != nil {
+			key := Orphan_Key{s.pid, s.start_unix}
+			seen_stopped[key] = {}
+			since, known := tracker.stopped_since[key]
+			if !known {
+				since = now_unix
+				tracker.stopped_since[key] = since
+			}
+			age = max(i64(0), now_unix - since)
+		}
+		if age < grace {
 			continue
 		}
 		append(&matches, Orphan_Stopped_Process{
@@ -84,6 +126,18 @@ orphan_stopped_detect :: proc(
 		})
 		summary.total_memory_bytes += s.memory_bytes
 		summary.oldest_age_seconds = max(summary.oldest_age_seconds, age)
+	}
+	if tracker != nil {
+		// Resumed and exited processes start over. Collect first: deleting
+		// while iterating a map is not safe.
+		stale := make([dynamic]Orphan_Key, 0, 0, context.temp_allocator)
+		defer delete(stale)
+		for key in tracker.stopped_since {
+			if key not_in seen_stopped do append(&stale, key)
+		}
+		for key in stale {
+			delete_key(&tracker.stopped_since, key)
+		}
 	}
 	if len(matches) == 0 {
 		return {}
@@ -98,14 +152,54 @@ orphan_stopped_detect :: proc(
 	return orphan_stopped_summary_clone(summary, allocator)
 }
 
+// orphan_filter_killed drops killed pids from one tick's samples and orphans
+// and recomputes the orphan totals. Only the two returned slices are allocated;
+// the strings inside still belong to the inputs, so free the slices with delete
+// rather than orphan_stopped_summary_destroy.
+orphan_filter_killed :: proc(
+	samples: []Process_Sample,
+	orphans: Orphan_Stopped_Summary,
+	killed_pids: []i32,
+	allocator := context.temp_allocator,
+) -> (filtered_samples: []Process_Sample, filtered_orphans: Orphan_Stopped_Summary) {
+	kept_samples := make([dynamic]Process_Sample, 0, len(samples), allocator)
+	for s in samples {
+		if !slice.contains(killed_pids, s.pid) do append(&kept_samples, s)
+	}
+	kept_orphans := make([dynamic]Orphan_Stopped_Process, 0, len(orphans.processes), allocator)
+	for p in orphans.processes {
+		if slice.contains(killed_pids, p.pid) do continue
+		append(&kept_orphans, p)
+		filtered_orphans.total_memory_bytes += p.memory_bytes
+		filtered_orphans.oldest_age_seconds = max(filtered_orphans.oldest_age_seconds, p.age_seconds)
+	}
+	filtered_orphans.count = len(kept_orphans)
+	filtered_orphans.processes = kept_orphans[:]
+	return kept_samples[:], filtered_orphans
+}
+
 @(private="file")
 orphan_kill_verified :: proc(
 	target: Orphan_Stopped_Process,
 	now_unix, grace: i64,
 	min_process_bytes: u64,
 	safelist: []string,
+	tracker: ^Orphan_Tracker,
 ) -> (bytes: u64, killed: bool) {
 	if target.pid <= 1 || target.pid == i32(os.get_pid()) || target.start_unix <= 0 {
+		return 0, false
+	}
+	// The live start time must equal target.start_unix below, so it is a valid
+	// fallback for the age when nothing tracked the stop.
+	since := target.start_unix
+	if tracker != nil {
+		stopped_since, tracked := tracker.stopped_since[Orphan_Key{target.pid, target.start_unix}]
+		if !tracked {
+			return 0, false
+		}
+		since = stopped_since
+	}
+	if now_unix - since < grace {
 		return 0, false
 	}
 	pid := posix.pid_t(target.pid)
@@ -118,7 +212,11 @@ orphan_kill_verified :: proc(
 	if n <= 0 || int(n) >= len(path) {
 		return 0, false
 	}
-	live_name := filepath.base(string(path[:n]))
+	live_path := string(path[:n])
+	if orphan_is_excluded_path(live_path) {
+		return 0, false
+	}
+	live_name := filepath.base(live_path)
 	if live_name == "" || live_name == "." || live_name == "/" || policy_safelisted(live_name, safelist) {
 		return 0, false
 	}
@@ -128,7 +226,7 @@ orphan_kill_verified :: proc(
 	bsd: darwin.proc_bsdinfo
 	if darwin.proc_pidinfo(pid, .BSDINFO, 0, &bsd, i32(size_of(bsd))) != i32(size_of(bsd)) ||
 	   bsd.pbi_status != PROC_STATUS_STOPPED || bsd.pbi_ppid != 1 || bsd.pbi_uid != uid ||
-	   i64(bsd.pbi_start_tvsec) != target.start_unix || now_unix - i64(bsd.pbi_start_tvsec) < grace {
+	   i64(bsd.pbi_start_tvsec) != target.start_unix {
 		return 0, false
 	}
 	if posix.kill(pid, .SIGKILL) != .OK {
@@ -144,13 +242,14 @@ orphan_stopped_reap :: proc(
 	min_process_bytes: u64,
 	safelist: []string,
 	allocator := context.allocator,
+	tracker: ^Orphan_Tracker = nil,
 ) -> Orphan_Reap_Result {
 	res: Orphan_Reap_Result
 	grace := i64(max(0.0, grace_seconds))
 	pids := make([]i32, len(targets), context.temp_allocator)
 	defer delete(pids, context.temp_allocator)
 	for target in targets {
-		bytes, killed := orphan_kill_verified(target, now_unix, grace, min_process_bytes, safelist)
+		bytes, killed := orphan_kill_verified(target, now_unix, grace, min_process_bytes, safelist, tracker)
 		if !killed {
 			res.skipped += 1
 			continue

@@ -10,7 +10,11 @@ set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$ROOT/../odin_libraries/scripts/odin-collections.sh"
-HW_INTERFACE_DIR=$(odin_collection_path hw_interface)
+# An explicit HW_INTERFACE_DIR wins, exactly as in build.sh and test.sh, where
+# only an unset one falls back to the shared hw_interface collection.
+if [ -z "${HW_INTERFACE_DIR:-}" ]; then
+  HW_INTERFACE_DIR=$(odin_collection_path hw_interface)
+fi
 BUILD="$ROOT/build"
 NAME=hw_activity_monitor
 LABEL=com.halwayland.hw_activity_monitor
@@ -36,7 +40,6 @@ APP_PID=""
 APP_LOG=""
 AGENT_WAS_LOADED=false
 INSTALLED_APP_WAS_RUNNING=false
-INSTALLED_APP_PID=""
 INSTALLED_APP_PATH=""
 
 case "$RSS_LIMIT_MB" in
@@ -98,16 +101,22 @@ resume_installed_agent() {
 
 # An installed .app copy (login item or a hand-launched bundle) is a second
 # daemon too: it would double every alert and fight the watcher for the socket.
+# Both install locations can hold a copy, so every running one is stopped; the
+# first one found is the bundle reopened on exit.
 suspend_installed_app() {
-  installed=$(ps -axo pid=,command= |
-    awk '/hw_activity_monitor\.app\/Contents\/MacOS\/hw_activity_monitor$/ {print $1 " " $2; exit}')
-  [ -n "$installed" ] || return 0
-  INSTALLED_APP_WAS_RUNNING=true
-  INSTALLED_APP_PID=${installed%% *}
-  INSTALLED_APP_PATH=${installed#* }
-  stop_pid "$INSTALLED_APP_PID"
-  printf '[%s] installed app copy stopped until the watcher exits (%s)\n' \
-    "$NAME" "$INSTALLED_APP_PATH"
+  for app_dir in "$HOME/Applications/hw_activity_monitor.app" "/Applications/hw_activity_monitor.app"; do
+    app_executable="$app_dir/Contents/MacOS/hw_activity_monitor"
+    for app_pid in $(ps -axo pid=,command= |
+      awk -v executable="$app_executable" '$2 == executable {print $1}'); do
+      INSTALLED_APP_WAS_RUNNING=true
+      if [ -z "$INSTALLED_APP_PATH" ]; then
+        INSTALLED_APP_PATH=$app_dir
+      fi
+      stop_pid "$app_pid"
+      printf '[%s] installed app copy stopped until the watcher exits (%s)\n' \
+        "$NAME" "$app_dir"
+    done
+  done
 }
 
 resume_installed_app() {
@@ -208,7 +217,9 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   esac
   rm -f "$APP_PID_FILE" "$WATCHER_PID_FILE"
   rmdir "$LOCK" 2>/dev/null || true
-  mkdir "$LOCK"
+  # Fatal on purpose: if another watcher recreated the lock between the rmdir
+  # and this mkdir, starting anyway would leave two watchers owning one build.
+  if ! mkdir "$LOCK" 2>/dev/null; then exit 0; fi
 fi
 
 # Write the pid atomically: a reader must never see a half-written file, and a

@@ -583,24 +583,14 @@ panel_sync_size :: proc(force := false) {
 	m := panel_metrics()
 	same_layout := layout == panel_sized_for && panel_range == panel_sized_range
 	same_font := abs(m.font_size - panel_sized_font) < 0.01
+	frame := panel_active_screen_visible_frame()
+	height_limit := panel_popover_height_limit(f32(frame.size.height))
 
 	switch layout {
 	case .Maximized:
-		if !force && panel_window.visible && same_layout && same_font {
-			return
-		}
-		panel_sized_for = layout
-		panel_sized_font = m.font_size
-		panel_sized_range = panel_range
-		panel_set_size(panel_maximized_width(), panel_maximized_height())
+		panel_set_size(panel_maximized_width(frame), panel_maximized_height(frame))
 	case .Settings:
-		if !force && panel_window.visible && same_layout && same_font {
-			return
-		}
-		panel_sized_for = layout
-		panel_sized_font = m.font_size
-		panel_sized_range = panel_range
-		panel_set_size(m.panel_width, m.settings_height)
+		panel_set_size(m.panel_width, min(m.settings_height, height_limit))
 	case .Popover:
 		needed := panel_popover_height(m)
 		target_h, should_resize := panel_target_popover_height(
@@ -610,14 +600,14 @@ panel_sync_size :: proc(force := false) {
 			same_layout,
 			same_font,
 		)
-		if !should_resize {
+		if !should_resize && panel.height <= height_limit {
 			return
 		}
-		panel_sized_for = layout
-		panel_sized_font = m.font_size
-		panel_sized_range = panel_range
-		panel_set_size(m.panel_width, target_h)
+		panel_set_size(m.panel_width, min(target_h, height_limit))
 	}
+	panel_sized_for = layout
+	panel_sized_font = m.font_size
+	panel_sized_range = panel_range
 }
 
 panel_content_changed :: proc() {
@@ -626,21 +616,16 @@ panel_content_changed :: proc() {
 	panel_check_geometry("content_changed")
 }
 
-panel_screen_visible_frame :: proc() -> NS.Rect {
-	screen := AK.Screen.mainScreen()
-	if screen == nil {
-		return panel_ns(0, 0, 1440, 900)
-	}
-	return screen->visibleFrame()
+panel_popover_height_limit :: proc(visible_height: f32) -> f32 {
+	// The visible frame already excludes the menu bar and Dock.
+	return max(1, visible_height - f32(PANEL_SCREEN_MARGIN + max(PANEL_ANCHOR_GAP, PANEL_SCREEN_MARGIN)))
 }
 
-panel_maximized_width :: proc() -> f32 {
-	frame := panel_screen_visible_frame()
+panel_maximized_width :: proc(frame: NS.Rect) -> f32 {
 	return f32(f64(frame.size.width) - PANEL_MAXIMIZED_MARGIN * 2)
 }
 
-panel_maximized_height :: proc() -> f32 {
-	frame := panel_screen_visible_frame()
+panel_maximized_height :: proc(frame: NS.Rect) -> f32 {
 	return f32(f64(frame.size.height) - PANEL_MAXIMIZED_MARGIN * 2)
 }
 
@@ -680,10 +665,7 @@ panel_popover_height :: proc(m: Panel_Metrics) -> f32 {
 }
 
 panel_settings_resized :: proc() {
-	m := panel_metrics()
-	panel_sized_for = .Settings
-	panel_sized_font = m.font_size
-	panel_set_size(m.panel_width, m.settings_height)
+	panel_sync_size()
 	panel_draw()
 }
 
@@ -874,7 +856,7 @@ panel_activate_control :: proc(id: hw_interface.Id) {
 	case .Settings:
 		settings_open()
 	case .Kill_Orphans:
-		monitor_request_reap_orphaned_stopped()
+		monitor_request_reap_orphaned_stopped(panel_orphaned_stopped().processes)
 	}
 }
 
@@ -890,7 +872,13 @@ panel_draw :: proc(force := false) {
 	_ = NS.scoped_autoreleasepool()
 	defer free_all(context.temp_allocator)
 	panel.drawing = true
-	defer panel.drawing = false
+	panel.draw_dirty = false
+	defer {
+		panel.drawing = false
+		if panel.draw_dirty {
+			panel_mark_dirty()
+		}
+	}
 
 	panel_sync_layer(panel.width, panel.height)
 	scale := f32(1)
@@ -940,7 +928,6 @@ panel_draw :: proc(force := false) {
 	encoder->endEncoding()
 	command_buffer->presentDrawable(drawable)
 	command_buffer->commit()
-	panel.draw_dirty = false
 
 	if hw_interface.animations_active(&panel.scene) {
 		panel_window_wake_display_link()
@@ -964,6 +951,12 @@ panel_compose_scene :: proc(
 	orphans: Orphan_Stopped_Summary = {},
 ) {
 	m := panel_metrics_for(font_size)
+	// Keep the settings controls above the fixed footer on shorter screens.
+	if settings.open && mode == .Popover {
+		for m.settings_height > size.y && m.font_size > f32(FONT_SIZE_MIN) {
+			m = panel_metrics_for(m.font_size - 1)
+		}
+	}
 	scene.theme = panel_theme_for(dark, m.font_size)
 	t := scene.theme
 	hw_interface.begin_frame(scene, size, {0, 0, 0, 0}, animation_time_s = now_s)
@@ -1214,7 +1207,7 @@ panel_draw_monitor_view :: proc(
 
 	content_height: f32
 	if show_rollup {
-		content_height = panel_measure_rollup_height(rollup_rows, m) if mode == .Maximized else panel_measure_rollup_popover_height(rollup_rows, m, has_orphans)
+		content_height = panel_measure_rollup_height(rollup_rows, m) if mode == .Maximized else panel_measure_rollup_popover_height(rollup_rows, m)
 	} else {
 		content_height = panel_measure_list_height(rows, mode, m)
 	}
@@ -1269,12 +1262,8 @@ panel_draw_monitor_view :: proc(
 	hw_interface.dev_end(scene, list_span)
 }
 
-panel_measure_rollup_popover_height :: proc(rows: []Ui_Rollup_Row, m: Panel_Metrics, has_orphans := false) -> f32 {
-	extra := m.orphan_banner_height + 4 if has_orphans else 0
-	if len(rows) == 0 {
-		return m.row_stride * 2 + extra
-	}
-	return f32(len(rows) * 2) * m.row_stride + extra
+panel_measure_rollup_popover_height :: proc(rows: []Ui_Rollup_Row, m: Panel_Metrics) -> f32 {
+	return f32(max(1, len(rows)) * 2) * m.row_stride
 }
 
 panel_draw_rollup_popover_rows :: proc(
@@ -1968,6 +1957,7 @@ panel_draw_settings_view :: proc(scene: ^hw_interface.Scene, card: hw_interface.
 	y += m.settings_seg_h + row_sp
 
 	// Font size control (- | 10 pt | +)
+	selected_font := panel_font_size()
 	step_w := math.round(28 * m.unit)
 	val_w := math.round(62 * m.unit)
 	step_gap := max(4, math.round(5 * m.unit))
@@ -1981,13 +1971,13 @@ panel_draw_settings_view :: proc(scene: ^hw_interface.Scene, card: hw_interface.
 		"−",
 		t.paper,
 		m.font_settings,
-		disabled = m.font_size <= f32(FONT_SIZE_MIN) + 0.01,
+		disabled = selected_font <= f32(FONT_SIZE_MIN) + 0.01,
 	)
 	panel_button(
 		scene,
 		hw_interface.Id(Panel_Control_Id.Settings_Font_Reset),
 		{font_x + step_w + step_gap, y, val_w, m.settings_btn_h},
-		fmt.tprintf("%.0f pt", math.round(f64(m.font_size))),
+		fmt.tprintf("%.0f pt", math.round(f64(selected_font))),
 		t.paper,
 		m.font_settings,
 	)
@@ -1998,7 +1988,7 @@ panel_draw_settings_view :: proc(scene: ^hw_interface.Scene, card: hw_interface.
 		"+",
 		t.paper,
 		m.font_settings,
-		disabled = m.font_size >= f32(FONT_SIZE_MAX) - 0.01,
+		disabled = selected_font >= f32(FONT_SIZE_MAX) - 0.01,
 	)
 	y += m.settings_btn_h + sec_sp
 

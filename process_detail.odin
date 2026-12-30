@@ -69,16 +69,6 @@ process_cwd_base :: proc(pid: posix.pid_t, allocator := context.temp_allocator) 
 	return strings.clone(filepath.base(path), allocator)
 }
 
-// process_detail_text is pure: the arguments and the working-directory base
-// in, one short label out. Empty means the name already says it all.
-process_detail_text :: proc(name: string, args: []string, cwd: string, allocator := context.temp_allocator) -> string {
-	label, needs_cwd := process_detail_label(name, args, allocator)
-	if needs_cwd {
-		return with_cwd(label, cwd, allocator)
-	}
-	return label
-}
-
 process_detail_for_pid :: proc(pid: posix.pid_t, name: string, buffer: []byte) -> string {
 	args := process_arguments(pid, buffer)
 	label, needs_cwd := process_detail_label(name, args, context.temp_allocator)
@@ -88,6 +78,9 @@ process_detail_for_pid :: proc(pid: posix.pid_t, name: string, buffer: []byte) -
 	return label
 }
 
+// process_detail_label is pure: the arguments in, one short label out, and
+// whether the working directory should follow it. Empty means the name already
+// says it all.
 process_detail_label :: proc(name: string, args: []string, allocator: runtime.Allocator) -> (string, bool) {
 	if len(args) == 0 {
 		return "", false
