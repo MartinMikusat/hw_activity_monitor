@@ -106,6 +106,17 @@ sampler_gpu_fractions :: proc(previous, current: map[Gpu_Client_Key]u64, seconds
 	return fractions
 }
 
+process_state_from_bsd :: proc(status: u32) -> Process_State {
+	switch status {
+	case 1: return .Idle
+	case 2: return .Running
+	case 3: return .Sleeping
+	case PROC_STATUS_STOPPED: return .Stopped
+	case 5: return .Zombie
+	}
+	return .Unknown
+}
+
 // sampler_scan returns one sample per process whose rusage could be read, with
 // cpu_fraction relative to the wall time since the previous scan. The first
 // scan after startup reports zero fractions: a delta needs two points.
@@ -202,7 +213,7 @@ sampler_scan_checked :: proc(sampler: ^Sampler, scratch := context.temp_allocato
 			}
 		}
 		fresh_details[pid] = entry
-		append(&rows, Process_Sample{
+		sample := Process_Sample{
 			pid            = i32(pid),
 			name           = strings.clone(name, scratch),
 			detail         = strings.clone(entry.detail, scratch),
@@ -210,7 +221,14 @@ sampler_scan_checked :: proc(sampler: ^Sampler, scratch := context.temp_allocato
 			gpu_fraction   = gpu_fractions[pid],
 			memory_bytes   = usage.ri_phys_footprint,
 			disk_write_bps = disk_write_bps,
-		})
+		}
+		bsd: darwin.proc_bsdinfo
+		if darwin.proc_pidinfo(pid, .BSDINFO, 0, &bsd, i32(size_of(bsd))) == i32(size_of(bsd)) {
+			sample.ppid = i32(bsd.pbi_ppid)
+			sample.state = process_state_from_bsd(bsd.pbi_status)
+			sample.start_unix = i64(bsd.pbi_start_tvsec)
+		}
+		append(&rows, sample)
 	}
 
 	fresh_ps := make(map[posix.pid_t]f64, len(inaccessible), context.allocator)
@@ -223,6 +241,8 @@ sampler_scan_checked :: proc(sampler: ^Sampler, scratch := context.temp_allocato
 			fresh_ps[row.pid] = row.cpu_seconds
 			append(&rows, Process_Sample{
 				pid          = i32(row.pid),
+				ppid         = row.ppid,
+				state        = row.state,
 				name         = row.name,
 				cpu_fraction = fraction,
 				gpu_fraction = gpu_fractions[row.pid],
@@ -250,6 +270,8 @@ sampler_scan_checked :: proc(sampler: ^Sampler, scratch := context.temp_allocato
 
 Ps_Row :: struct {
 	pid:         posix.pid_t,
+	ppid:        i32,
+	state:       Process_State,
 	rss_bytes:   u64,
 	cpu_seconds: f64,
 	name:        string,
@@ -277,7 +299,7 @@ ps_fallback_scan :: proc(inaccessible: map[posix.pid_t]struct{}, allocator := co
 		return nil
 	}
 	process, start_err := os.process_start({
-		command = {"/bin/ps", "-ax", "-o", "pid=,rss=,time=,comm="},
+		command = {"/bin/ps", "-axo", "pid=,ppid=,stat=,rss=,time=,comm="},
 		stdout  = w,
 	})
 	os.close(w)
@@ -345,7 +367,7 @@ ps_fallback_scan :: proc(inaccessible: map[posix.pid_t]struct{}, allocator := co
 	return nil
 }
 
-// parse_ps_output parses lines produced by `/bin/ps -ax -o pid=,rss=,time=,comm=`.
+// Older captures omit ppid and stat. Their second field after pid is CPU time.
 // Returned row names are cloned into allocator so the raw stdout buffer can be freed.
 parse_ps_output :: proc(output: string, allocator := context.temp_allocator, inaccessible: map[posix.pid_t]struct{} = nil) -> []Ps_Row {
 	rows := make([dynamic]Ps_Row, 0, 128, allocator)
@@ -366,9 +388,27 @@ parse_ps_output :: proc(output: string, allocator := context.temp_allocator, ina
 		if inaccessible != nil && posix.pid_t(pid_val) not_in inaccessible {
 			continue
 		}
-		rss_tok, after_rss, ok_rss := split_first_field(after_pid)
-		if !ok_rss {
+		parent, after_parent, _ := split_first_field(after_pid)
+		stat, after_stat, ok_stat := split_first_field(after_parent)
+		if !ok_stat {
 			continue
+		}
+		ppid: i32
+		state: Process_State
+		rss_tok, after_rss := parent, after_parent
+		if strings.index_byte(stat, ':') < 0 {
+			value, valid := strconv.parse_i64(parent)
+			if !valid || value < 0 || value > i64(max(i32)) {
+				continue
+			}
+			ppid = i32(value)
+			switch stat[0] {
+			case 'T':           state = .Stopped
+			case 'R':           state = .Running
+			case 'S', 'I', 'U': state = .Sleeping
+			case 'Z':           state = .Zombie
+			}
+			rss_tok, after_rss, _ = split_first_field(after_stat)
 		}
 		time_tok, comm, ok_time := split_first_field(after_rss)
 		if !ok_time || comm == "" {
@@ -388,6 +428,8 @@ parse_ps_output :: proc(output: string, allocator := context.temp_allocator, ina
 		}
 		append(&rows, Ps_Row{
 			pid         = posix.pid_t(pid_val),
+			ppid        = ppid,
+			state       = state,
 			rss_bytes   = rss_kib * 1024,
 			cpu_seconds = cpu_seconds,
 			name        = strings.clone(name, allocator),

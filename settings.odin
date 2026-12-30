@@ -319,6 +319,11 @@ settings_activate :: proc(id: hw_interface.Id) -> bool {
 		settings.draft.show_window_memory = !settings.draft.show_window_memory
 		panel_mark_dirty()
 		return true
+	case .Settings_Check_Auto_Reap_Orphans:
+		settings_blur_field()
+		settings.draft.orphan_stopped_auto_reap = !settings.draft.orphan_stopped_auto_reap
+		panel_mark_dirty()
+		return true
 	case .Settings_Theme_System:
 		settings_blur_field()
 		settings.draft.theme = .System

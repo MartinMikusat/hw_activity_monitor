@@ -50,6 +50,9 @@ IPC_JSON_OPTIONS :: json.Marshal_Options {
 
 Ipc_Process :: struct {
 	pid:            i32,
+	ppid:           i32,
+	state:          string, // process_state_code: "R", "S", "T", ...
+	start_unix:     i64,
 	name:           string,
 	detail:         string,
 	cpu_percent:    f64,
@@ -98,6 +101,7 @@ Ipc_Snapshot :: struct {
 	groups:            []Ipc_Group,
 	processes:         []Ipc_Process,
 	active_episodes:   []Ipc_Episode,
+	orphaned_stopped:  Orphan_Stopped_Summary,
 }
 
 Ipc_Rollup_Bucket :: struct {
@@ -229,6 +233,7 @@ ipc_snapshot_destroy :: proc(snap: ^Ipc_Snapshot, allocator := context.allocator
 	}
 	delete(snap.groups, allocator)
 	for process in snap.processes {
+		delete(process.state, allocator)
 		delete(process.name, allocator)
 		delete(process.detail, allocator)
 	}
@@ -238,6 +243,7 @@ ipc_snapshot_destroy :: proc(snap: ^Ipc_Snapshot, allocator := context.allocator
 		delete(episode.name, allocator)
 	}
 	delete(snap.active_episodes, allocator)
+	orphan_stopped_summary_destroy(&snap.orphaned_stopped, allocator)
 	snap^ = {}
 }
 
@@ -281,8 +287,8 @@ ipc_append_episodes :: proc(
 }
 
 // ipc_build_snapshot copies one tick's measurements into a self-contained
-// snapshot: groups ranked by urgency, every process, and the open episodes.
-// Free it with ipc_snapshot_destroy and the same allocator.
+// snapshot: groups ranked by urgency, every process, the open episodes, and a
+// copy of the orphaned stopped processes. Free it with ipc_snapshot_destroy and the same allocator.
 ipc_build_snapshot :: proc(
 	groups: []Group_Sample,
 	samples: []Process_Sample,
@@ -294,6 +300,7 @@ ipc_build_snapshot :: proc(
 	now: time.Tick,
 	now_unix: i64,
 	allocator := context.allocator,
+	orphans: Orphan_Stopped_Summary = {},
 ) -> Ipc_Snapshot {
 	snap := Ipc_Snapshot {
 		captured_unix     = now_unix,
@@ -303,6 +310,7 @@ ipc_build_snapshot :: proc(
 		cpu_cores         = cpu_cores,
 		process_count     = len(samples),
 		config            = config,
+		orphaned_stopped  = orphan_stopped_summary_clone(orphans, allocator),
 	}
 	snap.config.safelist = make([]string, len(config.safelist), allocator)
 	for entry, index in config.safelist {
@@ -317,6 +325,9 @@ ipc_build_snapshot :: proc(
 		gpu_by_name[sample.name] = gpu_by_name[sample.name] + gpu_percent
 		snap.processes[index] = Ipc_Process {
 			pid            = sample.pid,
+			ppid           = sample.ppid,
+			state          = strings.clone(process_state_code(sample.state), allocator),
+			start_unix     = sample.start_unix,
 			name           = strings.clone(sample.name, allocator),
 			detail         = strings.clone(sample.detail, allocator),
 			cpu_percent    = sample.cpu_fraction * 100,
@@ -612,9 +623,10 @@ ipc_update_snapshot :: proc(
 	cpu_cores: int,
 	now: time.Tick,
 	now_unix: i64,
+	orphans: Orphan_Stopped_Summary = {},
 ) {
 	allocator := runtime.heap_allocator()
-	next := ipc_build_snapshot(groups, samples, trends, tracker, config, total_percent, cpu_cores, now, now_unix, allocator)
+	next := ipc_build_snapshot(groups, samples, trends, tracker, config, total_percent, cpu_cores, now, now_unix, allocator, orphans)
 	sync.lock(&ipc_state.mutex)
 	previous := ipc_state.snapshot
 	ipc_state.snapshot = next

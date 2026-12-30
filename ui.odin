@@ -93,6 +93,7 @@ Ui_Snapshot :: struct {
 	rollup_rows:   []Ui_Rollup_Row,
 	rollup_header: string,
 	rollup_text:   string,
+	orphaned_stopped: Orphan_Stopped_Summary,
 }
 
 Ui_State :: struct {
@@ -1367,6 +1368,7 @@ ui_post_snapshot :: proc(
 	rollup_rows: []Ui_Rollup_Row = nil,
 	rollup_header: string = "",
 	rollup_text: string = "",
+	orphaned_stopped: Orphan_Stopped_Summary = {},
 ) {
 	if ui_state.app == nil {
 		return // headless fallback: nothing to draw
@@ -1384,6 +1386,7 @@ ui_post_snapshot :: proc(
 		rollup_header = rollup_header,
 		rollup_text   = rollup_text,
 	}
+	snapshot.orphaned_stopped = orphan_stopped_summary_clone(orphaned_stopped, snapshot.allocator)
 	dispatch_async_f(&_dispatch_main_q, snapshot, ui_apply_snapshot_c)
 }
 
@@ -1402,6 +1405,17 @@ ui_apply_snapshot :: proc(snapshot: ^Ui_Snapshot) {
 	ui_set_status_title(fmt.tprintf("%2.0f%%", snapshot.total_percent))
 	ui_snapshot_reorder(snapshot)
 	previous := ui_state.snapshot
+	// When the panel is hidden, the worker skips rebuilding 8h rollup rows on
+	// unchanged minutes. Carry over the previous snapshot's rollup strings and
+	// rows so opening the 8h tab never flashes empty.
+	if previous != nil && snapshot.rollup_rows == nil && snapshot.rollup_header == "" && (previous.rollup_rows != nil || previous.rollup_header != "") {
+		snapshot.rollup_rows = previous.rollup_rows
+		snapshot.rollup_header = previous.rollup_header
+		snapshot.rollup_text = previous.rollup_text
+		previous.rollup_rows = nil
+		previous.rollup_header = ""
+		previous.rollup_text = ""
+	}
 	ui_state.snapshot = snapshot
 	if !ui_snapshot_applied {
 		ui_snapshot_applied = true
@@ -1459,6 +1473,7 @@ ui_snapshot_destroy :: proc(snapshot: ^Ui_Snapshot) {
 	if snapshot.rollup_text != "" {
 		delete(snapshot.rollup_text, snapshot.allocator)
 	}
+	orphan_stopped_summary_destroy(&snapshot.orphaned_stopped, snapshot.allocator)
 	free(snapshot, snapshot.allocator)
 }
 

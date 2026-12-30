@@ -160,7 +160,7 @@ reports runaway CPU and memory and never kills anything.
   independent episodes per name: a dimension that drops below its budget resets
   even while the other stays hot.
 - Agent access (IPC + MCP): `ipc.odin` serves the latest in-memory snapshot,
-  active alert episodes, and live 8-hour rollup over an owner-only (`0600`)
+  active alert episodes, orphaned stopped summary, and live 8-hour rollup over an owner-only (`0600`)
   Unix domain socket at `~/Library/Application Support/hw_activity_monitor/daemon.sock`
   (`HW_ACTIVITY_MONITOR_SOCK` override for tests), with zero disk writes on
   each tick. `mcp.odin` (`hw_activity_monitor --mcp`, launched via
@@ -170,3 +170,14 @@ reports runaway CPU and memory and never kills anything.
   fresh one-second libproc/GPU sample, the persisted `history_8h.bin`, the
   JSONL log, and `config.json`. `skills/activity-monitor/SKILL.md` teaches
   agents when to call these tools.
+- Orphaned stopped (`T`-state) processes (`orphan.odin`, `orphan_test.odin`):
+  each tick records process state (`pbi_status`), `ppid`, and `start_unix` via
+  `proc_pidinfo(.BSDINFO)` alongside `ri_phys_footprint`. Non-safelisted
+  processes with `state == .Stopped && ppid == 1 && age >= orphan_stopped_grace_seconds`
+  surface in the panel's "Frozen orphans" banner, `activity_current`, and a
+  rate-limited `orphaned_stopped` alert. Notify-only by default: the panel
+  offers a one-click "Kill Frozen" button (and an opt-in `orphan_stopped_auto_reap`
+  setting above `orphan_stopped_auto_reap_memory_mb` with a per-process floor
+  `orphan_stopped_min_process_mb`); `orphan_stopped_reap` re-verifies `SSTOP`,
+  `ppid == 1`, `start_unix`, age, UID, footprint floor, and safelist live right
+  before `SIGKILL` and logs an `orphaned_reaped` event.

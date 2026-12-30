@@ -91,6 +91,7 @@ Panel_Metrics :: struct {
 	settings_check_h: f32,
 	settings_btn_h:   f32,
 	settings_height:  f32,
+	orphan_banner_height: f32,
 }
 
 panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
@@ -115,6 +116,7 @@ panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
 		btn_h + sec_sp +
 		math.round(18 * u) + math.round(4 * u) +
 		6 * check_h + 5 * check_sp +
+		check_h + check_sp + math.round(18 * u) + math.round(4 * u) + check_h +
 		sec_sp + btn_h + pad_v + max(2, math.round(2.5 * u))
 
 	return {
@@ -163,6 +165,7 @@ panel_metrics_for :: proc(font_size: f32) -> Panel_Metrics {
 		settings_check_h = check_h,
 		settings_btn_h   = btn_h,
 		settings_height  = settings_h,
+		orphan_banner_height = math.round(28 * u),
 	}
 }
 
@@ -194,6 +197,7 @@ Panel_Control_Id :: enum u64 {
 	Range_Live,
 	Range_8h,
 	Settings,
+	Kill_Orphans,
 	List_Viewport,
 	List_Scroll_H,
 	List_Scroll_V,
@@ -215,6 +219,7 @@ Panel_Control_Id :: enum u64 {
 	Settings_Check_Disk_Write,
 	Settings_Check_Window_Cpu,
 	Settings_Check_Window_Memory,
+	Settings_Check_Auto_Reap_Orphans,
 	Settings_Cancel,
 	Settings_Save,
 }
@@ -639,9 +644,9 @@ panel_maximized_height :: proc() -> f32 {
 	return f32(f64(frame.size.height) - PANEL_MAXIMIZED_MARGIN * 2)
 }
 
-panel_popover_height_for_data_rows :: proc(data_rows: int, m: Panel_Metrics) -> f32 {
+panel_popover_height_for_data_rows :: proc(data_rows: int, m: Panel_Metrics, has_orphans := false) -> f32 {
 	rows := data_rows == 0 ? 1 : data_rows
-	chrome := m.header_height + m.labels_height + m.pad_y * 2 + 12
+	chrome := m.header_height + m.labels_height + m.pad_y * 2 + 12 + (m.orphan_banner_height + 4 if has_orphans else 0)
 	return clamp(
 		chrome + f32(rows) * m.row_stride,
 		m.min_height,
@@ -649,14 +654,14 @@ panel_popover_height_for_data_rows :: proc(data_rows: int, m: Panel_Metrics) -> 
 	)
 }
 
-panel_popover_height_for_rows :: proc(rows: []Ui_Row, m: Panel_Metrics) -> f32 {
+panel_popover_height_for_rows :: proc(rows: []Ui_Row, m: Panel_Metrics, has_orphans := false) -> f32 {
 	data_rows := 0
 	for row in rows {
 		if row.kind != .Header {
 			data_rows += 1
 		}
 	}
-	return panel_popover_height_for_data_rows(data_rows, m)
+	return panel_popover_height_for_data_rows(data_rows, m, has_orphans)
 }
 
 panel_popover_height :: proc(m: Panel_Metrics) -> f32 {
@@ -671,7 +676,7 @@ panel_popover_height :: proc(m: Panel_Metrics) -> f32 {
 			}
 		}
 	}
-	return panel_popover_height_for_data_rows(data_rows, m)
+	return panel_popover_height_for_data_rows(data_rows, m, panel_orphaned_stopped().count > 0)
 }
 
 panel_settings_resized :: proc() {
@@ -868,6 +873,8 @@ panel_activate_control :: proc(id: hw_interface.Id) {
 		panel_set_range(.Hours_8)
 	case .Settings:
 		settings_open()
+	case .Kill_Orphans:
+		monitor_request_reap_orphaned_stopped()
 	}
 }
 
@@ -954,6 +961,7 @@ panel_compose_scene :: proc(
 	rollup_rows: []Ui_Rollup_Row = nil,
 	rollup_header: string = "",
 	range: Panel_Range = .Live,
+	orphans: Orphan_Stopped_Summary = {},
 ) {
 	m := panel_metrics_for(font_size)
 	scene.theme = panel_theme_for(dark, m.font_size)
@@ -969,7 +977,11 @@ panel_compose_scene :: proc(
 		panel_draw_settings_view(scene, card, m)
 		hw_interface.dev_end(scene, s_scope)
 	} else {
-		panel_draw_monitor_view(scene, card, rows, mode, now_s, m, rollup_rows, rollup_header, range)
+		effective_orphans := orphans
+		if effective_orphans.count == 0 {
+			effective_orphans = panel_orphaned_stopped()
+		}
+		panel_draw_monitor_view(scene, card, rows, mode, now_s, m, rollup_rows, rollup_header, range, effective_orphans)
 	}
 
 	_ = hw_interface.end_frame(scene)
@@ -1018,6 +1030,13 @@ panel_rule_color :: proc(t: hw_interface.Theme, subtle := false) -> hw_interface
 		return hw_interface.with_opacity(base, 0.30 if subtle else 0.55)
 	}
 	return hw_interface.with_opacity(base, 0.55) if subtle else base
+}
+
+panel_orphaned_stopped :: proc() -> Orphan_Stopped_Summary {
+	if ui_state.snapshot != nil {
+		return ui_state.snapshot.orphaned_stopped
+	}
+	return {}
 }
 
 panel_row_order :: proc() -> Row_Order {
@@ -1142,6 +1161,7 @@ panel_draw_monitor_view :: proc(
 	rollup_rows: []Ui_Rollup_Row = nil,
 	rollup_header: string = "",
 	range: Panel_Range = .Live,
+	orphans: Orphan_Stopped_Summary = {},
 ) {
 	t := scene.theme
 	stats := panel_stats()
@@ -1166,7 +1186,25 @@ panel_draw_monitor_view :: proc(
 	}
 	panel_draw_header_bar(scene, card, title, mode, show_controls = true, m = m, range = range)
 
-	labels_y := card.y + m.header_height + 4
+	has_orphans := orphans.count > 0
+	if has_orphans {
+		banner_y := card.y + m.header_height + 4
+		banner_span := hw_interface.dev_begin(scene, "panel.orphans", "Frozen orphans banner")
+		banner := hw_interface.Rect{card.x + m.pad_x, banner_y, max(44, card.w - m.pad_x * 2), m.orphan_banner_height}
+		fill := hw_interface.mix_color(t.canvas, t.invalid, 0.14)
+		hw_interface.rounded_rect(scene, banner, fill, 0, panel_rule_color(t), 1)
+		hw_interface.rounded_rect(scene, {banner.x, banner.y, 3, banner.h}, t.invalid)
+		btn_w := math.round(104 * m.unit)
+		btn_h := min(m.btn_h, max(1, banner.h - math.round(4 * m.unit)))
+		btn_x := banner.x + banner.w - btn_w - math.round(6 * m.unit)
+		btn_y := banner.y + (banner.h - btn_h) / 2
+		label_rect := hw_interface.Rect{banner.x + math.round(10 * m.unit), banner.y, max(40, btn_x - banner.x - math.round(10 * m.unit) - math.round(8 * m.unit)), banner.h}
+		hw_interface.label(scene, label_rect, fmt.tprintf("Frozen orphans: %d · %s · oldest %s", orphans.count, format_bytes(orphans.total_memory_bytes), format_duration_short(f64(orphans.oldest_age_seconds))), m.font_size, t.ink, .Mono, .Left, fit = true)
+		panel_button(scene, hw_interface.Id(Panel_Control_Id.Kill_Orphans), {btn_x, btn_y, btn_w, btn_h}, "Kill Frozen", t.invalid, m.font_size)
+		hw_interface.dev_end(scene, banner_span)
+	}
+
+	labels_y := card.y + m.header_height + 4 + (m.orphan_banner_height + 4 if has_orphans else 0)
 	list_bounds := hw_interface.Rect{
 		card.x + m.pad_x,
 		labels_y + m.labels_height + 4,
@@ -1176,7 +1214,7 @@ panel_draw_monitor_view :: proc(
 
 	content_height: f32
 	if show_rollup {
-		content_height = panel_measure_rollup_height(rollup_rows, m) if mode == .Maximized else panel_measure_rollup_popover_height(rollup_rows, m)
+		content_height = panel_measure_rollup_height(rollup_rows, m) if mode == .Maximized else panel_measure_rollup_popover_height(rollup_rows, m, has_orphans)
 	} else {
 		content_height = panel_measure_list_height(rows, mode, m)
 	}
@@ -1231,11 +1269,12 @@ panel_draw_monitor_view :: proc(
 	hw_interface.dev_end(scene, list_span)
 }
 
-panel_measure_rollup_popover_height :: proc(rows: []Ui_Rollup_Row, m: Panel_Metrics) -> f32 {
+panel_measure_rollup_popover_height :: proc(rows: []Ui_Rollup_Row, m: Panel_Metrics, has_orphans := false) -> f32 {
+	extra := m.orphan_banner_height + 4 if has_orphans else 0
 	if len(rows) == 0 {
-		return m.row_stride * 2
+		return m.row_stride * 2 + extra
 	}
-	return f32(len(rows) * 2) * m.row_stride
+	return f32(len(rows) * 2) * m.row_stride + extra
 }
 
 panel_draw_rollup_popover_rows :: proc(
@@ -1979,6 +2018,12 @@ panel_draw_settings_view :: proc(scene: ^hw_interface.Scene, card: hw_interface.
 	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Window_Cpu), {x, y, w, m.settings_check_h}, fmt.tprintf("%s CPU average", window_text), settings.draft.show_window_cpu)
 	y += m.settings_check_h + check_sp
 	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Window_Memory), {x, y, w, m.settings_check_h}, fmt.tprintf("%s memory change", window_text), settings.draft.show_window_memory)
+	y += m.settings_check_h + check_sp
+
+	_ = hw_interface.swiss_sub_heading(scene, {x, y, w, math.round(18 * m.unit)}, "Cleanup", rule = true)
+	y += math.round(18 * m.unit) + math.round(4 * m.unit)
+
+	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Auto_Reap_Orphans), {x, y, w, m.settings_check_h}, "Auto-reap frozen orphans", settings.draft.orphan_stopped_auto_reap)
 
 	// Footer: hairline divider + status message + Cancel / Save buttons
 	save_w := math.round(70 * m.unit)

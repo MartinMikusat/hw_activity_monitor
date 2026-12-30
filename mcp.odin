@@ -21,7 +21,7 @@ Mcp_Context :: struct {
 }
 
 MCP_TOOLS :: `{"tools":[
-{"name":"activity_current","description":"Read current process activity grouped by executable, including CPU, GPU, footprint, physical writes, window trends and active alerts. Search names or process details. Falls back to a one-second scan when offline.","inputSchema":{"type":"object","additionalProperties":false,"properties":{
+{"name":"activity_current","description":"Read current process activity grouped by executable, including CPU, GPU, footprint, physical writes, window trends and active alerts. Each process has its ppid, start_unix and state (R running, S sleeping, I idle, T stopped, Z zombie, ? unknown). orphaned_stopped summarizes stopped processes whose parent has exited, with count, total memory, oldest age and PIDs, regardless of the group filters. Search names or process details. Falls back to a one-second scan when offline.","inputSchema":{"type":"object","additionalProperties":false,"properties":{
 "limit":{"type":"integer","default":25,"minimum":1,"maximum":200},
 "sort":{"type":"string","enum":["urgency","cpu","memory","gpu","disk_write","window_cpu","window_memory_growth"],"default":"urgency"},
 "name":{"type":"string","description":"Case-insensitive group or process detail substring"},
@@ -32,8 +32,8 @@ MCP_TOOLS :: `{"tools":[
 "hours":{"type":"number","default":8,"minimum":0.05,"maximum":8},"limit":{"type":"integer","default":25,"minimum":1,"maximum":200},
 "sort":{"type":"string","enum":["urgency","cpu_seconds","cpu_peak","cpu_avg","memory_peak","memory_avg","disk_write"],"default":"urgency"},
 "name":{"type":"string","description":"Case-insensitive group substring"},"active_only":{"type":"boolean","default":false},"exited_only":{"type":"boolean","default":false},"include_buckets":{"type":"boolean","default":false}}}},
-{"name":"activity_alerts","description":"Read logged runaway CPU, memory and disk write alerts newest first. Select an event such as started or all to include daemon lifecycle events.","inputSchema":{"type":"object","additionalProperties":false,"properties":{
-"limit":{"type":"integer","default":50,"minimum":1,"maximum":500},"alerts_only":{"type":"boolean","default":true},"event":{"type":"string"},"kind":{"type":"string","enum":["cpu","memory","disk_write"]},"name":{"type":"string"},"since_hours":{"type":"number","exclusiveMinimum":0}}}},
+{"name":"activity_alerts","description":"Read logged runaway CPU, memory, disk write and orphaned_stopped (stopped processes left behind by an exited parent) alerts newest first. Select an event such as started or all to include daemon lifecycle events.","inputSchema":{"type":"object","additionalProperties":false,"properties":{
+"limit":{"type":"integer","default":50,"minimum":1,"maximum":500},"alerts_only":{"type":"boolean","default":true},"event":{"type":"string"},"kind":{"type":"string","enum":["cpu","memory","disk_write","orphaned_stopped"]},"name":{"type":"string"},"since_hours":{"type":"number","exclusiveMinimum":0}}}},
 {"name":"activity_process","description":"Investigate a live PID, executable name or process detail. Combine current process details and active episodes with group history, minute buckets and recent alerts. Use a name for exited groups.","inputSchema":{"type":"object","additionalProperties":false,"anyOf":[{"required":["name"]},{"required":["pid"]}],"properties":{
 "name":{"type":"string","minLength":1},"pid":{"type":"integer","minimum":1},"hours":{"type":"number","default":8,"minimum":0.05,"maximum":8},"include_buckets":{"type":"boolean","default":true},"alert_limit":{"type":"integer","default":20,"minimum":1,"maximum":500}}}},
 {"name":"activity_config","description":"Check daemon reachability, last sample age, effective sampling and alert settings, safelist, socket, history and event log files.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}}
@@ -338,8 +338,11 @@ mcp_scan :: proc(ctx: ^Mcp_Context) -> Ipc_Snapshot {
 	samples := sampler_scan(&s)
 	cores := max(1, os.get_processor_core_count())
 	tracker: Tracker
-	snap := ipc_build_snapshot(group_samples(samples), samples, nil, &tracker, mcp_load_config(ctx),
-	                           ui_total_percent(samples, cores), cores, time.tick_now(), mcp_now())
+	cfg := mcp_load_config(ctx)
+	now_unix := mcp_now()
+	orphans := orphan_stopped_detect(samples, now_unix, cfg.orphan_stopped_grace_seconds, cfg.safelist, context.temp_allocator)
+	snap := ipc_build_snapshot(group_samples(samples), samples, nil, &tracker, cfg,
+	                           ui_total_percent(samples, cores), cores, time.tick_now(), now_unix, orphans = orphans)
 	snap.daemon_pid = 0
 	return snap
 }
@@ -479,6 +482,9 @@ mcp_process_higher :: proc(a, b: Ipc_Process) -> bool {
 
 Mcp_Process_Out :: struct {
 	pid:            i32,
+	ppid:           i32,
+	state:          string,
+	start_unix:     i64,
 	name:           string,
 	detail:         string,
 	cpu_percent:    f64,
@@ -486,6 +492,25 @@ Mcp_Process_Out :: struct {
 	memory_bytes:   u64,
 	memory_mb:      f64,
 	disk_write_bps: f64,
+}
+
+Mcp_Orphan_Process_Out :: struct {
+	pid:          i32,
+	ppid:         i32,
+	name:         string,
+	detail:       string,
+	memory_bytes: u64,
+	memory_mb:    f64,
+	start_unix:   i64,
+	age_seconds:  i64,
+}
+
+Mcp_Orphan_Summary_Out :: struct {
+	count:              int,
+	total_memory_bytes: u64,
+	total_memory_mb:    f64,
+	oldest_age_seconds: i64,
+	processes:          []Mcp_Orphan_Process_Out,
 }
 
 Mcp_Group_Out :: struct {
@@ -524,13 +549,48 @@ Mcp_Current_Summary :: struct {
 }
 
 Mcp_Current_Reply :: struct {
-	source:          string,
-	captured_at:     string,
-	captured_unix:   i64,
-	age_seconds:     i64,
-	summary:         Mcp_Current_Summary,
-	active_episodes: []Ipc_Episode,
-	groups:          []Mcp_Group_Out,
+	source:           string,
+	captured_at:      string,
+	captured_unix:    i64,
+	age_seconds:      i64,
+	summary:          Mcp_Current_Summary,
+	active_episodes:  []Ipc_Episode,
+	orphaned_stopped: Mcp_Orphan_Summary_Out,
+	groups:           []Mcp_Group_Out,
+}
+
+// mcp_orphans reports every orphaned stopped process, or for an investigation
+// only those matching the PID and query, with totals over the matches.
+mcp_orphans :: proc(summary: Orphan_Stopped_Summary, investigate: bool, pid: i32, lower_query: string) -> Mcp_Orphan_Summary_Out {
+	out := Mcp_Orphan_Summary_Out{
+		count              = summary.count,
+		total_memory_bytes = summary.total_memory_bytes,
+		oldest_age_seconds = summary.oldest_age_seconds,
+	}
+	if investigate do out = {}
+	rows := make([dynamic]Mcp_Orphan_Process_Out, 0, len(summary.processes))
+	for p in summary.processes {
+		if investigate {
+			if pid != 0 && p.pid != pid do continue
+			if !mcp_matches(p.name, lower_query) && !mcp_matches(p.detail, lower_query) do continue
+			out.count += 1
+			out.total_memory_bytes += p.memory_bytes
+			out.oldest_age_seconds = max(out.oldest_age_seconds, p.age_seconds)
+		}
+		append(&rows, Mcp_Orphan_Process_Out{
+			pid          = p.pid,
+			ppid         = p.ppid,
+			name         = p.name,
+			detail       = p.detail,
+			memory_bytes = p.memory_bytes,
+			memory_mb    = f64(p.memory_bytes) / MCP_MB,
+			start_unix   = p.start_unix,
+			age_seconds  = p.age_seconds,
+		})
+	}
+	out.total_memory_mb = f64(out.total_memory_bytes) / MCP_MB
+	out.processes = rows[:]
+	return out
 }
 
 mcp_live :: proc(ctx: ^Mcp_Context, args: json.Object, investigate: bool) -> string {
@@ -610,6 +670,9 @@ mcp_live :: proc(ctx: ^Mcp_Context, args: json.Object, investigate: bool) -> str
 			for p in members[:min(process_limit, len(members))] {
 				append(&processes, Mcp_Process_Out{
 					pid            = p.pid,
+					ppid           = p.ppid,
+					state          = p.state,
+					start_unix     = p.start_unix,
 					name           = p.name,
 					detail         = p.detail,
 					cpu_percent    = p.cpu_percent,
@@ -644,6 +707,7 @@ mcp_live :: proc(ctx: ^Mcp_Context, args: json.Object, investigate: bool) -> str
 			window_seconds    = snap.config.window_seconds,
 		},
 		active_episodes = episodes[:],
+		orphaned_stopped = mcp_orphans(snap.orphaned_stopped, investigate, pid, query),
 		groups          = groups[:],
 	})
 	if !investigate do return current

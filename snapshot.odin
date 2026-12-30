@@ -107,6 +107,20 @@ run_snapshot :: proc(out_dir: string) -> bool {
 		return false
 	}
 
+	// Popover with frozen orphans banner light & dark
+	orphans := snapshot_sample_orphans()
+	popover_orphans_h := panel_popover_height_for_rows(rows, m, true)
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_range_motion = {}
+	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_orphans_h}, rows, .Popover, false, fmt.tprintf("%s/popover_orphans_light.png", out_dir), orphans = orphans) {
+		return false
+	}
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_range_motion = {}
+	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_orphans_h}, rows, .Popover, true, fmt.tprintf("%s/popover_orphans_dark.png", out_dir), orphans = orphans) {
+		return false
+	}
+
 	// Settings light & dark
 	settings.open = true
 	settings.draft = config_defaults()
@@ -128,7 +142,7 @@ run_snapshot :: proc(out_dir: string) -> bool {
 		return false
 	}
 
-	fmt.printf("[snapshot] wrote 12 PNGs to %s\n", out_dir)
+	fmt.printf("[snapshot] wrote 14 PNGs to %s\n", out_dir)
 	return true
 }
 
@@ -146,10 +160,11 @@ snapshot_render_scene :: proc(
 	rollup_rows: []Ui_Rollup_Row = nil,
 	rollup_header: string = "",
 	range: Panel_Range = .Live,
+	orphans: Orphan_Stopped_Summary = {},
 ) -> bool {
 	_ = NS.scoped_autoreleasepool()
 	defer free_all(context.temp_allocator)
-	panel_compose_scene(scene, size, rows, mode, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), rollup_rows = rollup_rows, rollup_header = rollup_header, range = range)
+	panel_compose_scene(scene, size, rows, mode, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), rollup_rows = rollup_rows, rollup_header = rollup_header, range = range, orphans = orphans)
 	if scene.overflow {
 		fmt.eprintln("[snapshot] scene overflowed for", path)
 		return false
@@ -231,6 +246,20 @@ SNAPSHOT_MEM_2 := [?]f32{1.4e9, 1.42e9, 1.45e9, 1.48e9, 1.50e9, 1.55e9, 1.53e9, 
 SNAPSHOT_CPU_3 := [?]f32{4, 6, 5, 9, 14, 12, 8, 7, 11, 10, 9, 8}
 @(private="file")
 SNAPSHOT_MEM_3 := [?]f32{620e6, 625e6, 630e6, 628e6, 635e6, 640e6, 638e6, 642e6}
+
+@(private="file")
+snapshot_sample_orphans :: proc() -> Orphan_Stopped_Summary {
+	processes := make([]Orphan_Stopped_Process, 3)
+	processes[0] = {pid = 8123, ppid = 1, name = "python3", detail = "python3 worker.py", memory_bytes = 1_100_000_000, start_unix = 1_700_000_000, age_seconds = 4 * 3600 + 12 * 60}
+	processes[1] = {pid = 8150, ppid = 1, name = "node", detail = "node server.js", memory_bytes = 800_000_000, start_unix = 1_700_000_600, age_seconds = 3 * 3600 + 40 * 60}
+	processes[2] = {pid = 8199, ppid = 1, name = "Chrome Helper", detail = "Chrome Helper (Renderer)", memory_bytes = 500_000_000, start_unix = 1_700_001_200, age_seconds = 2 * 3600 + 5 * 60}
+	return {
+		count = 3,
+		total_memory_bytes = u64(2.4e9),
+		oldest_age_seconds = 4 * 3600 + 12 * 60,
+		processes = processes,
+	}
+}
 
 @(private="file")
 snapshot_sample_rows :: proc() -> []Ui_Row {
@@ -389,6 +418,9 @@ dev_compose_view :: proc(scene: ^hw_interface.Scene, view: string, dark: bool) -
 	case "", "popover":
 		size = {m.panel_width, panel_popover_height_for_rows(rows, m)}
 		panel_compose_scene(scene, size, rows, .Popover, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT))
+	case "popover_orphans":
+		size = {m.panel_width, panel_popover_height_for_rows(rows, m, true)}
+		panel_compose_scene(scene, size, rows, .Popover, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), orphans = snapshot_sample_orphans())
 	case "maximized":
 		size = {1200, 680}
 		panel_compose_scene(scene, size, rows, .Maximized, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT))

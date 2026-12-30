@@ -431,3 +431,56 @@ panel_table_width_is_stable_with_or_without_scrollbar :: proc(t: ^testing.T) {
 	testing.expect_value(t, without_bar.w, with_bar.w)
 	testing.expect_value(t, without_bar.w, list_bounds.w - gutter)
 }
+
+@(test)
+panel_popover_height_grows_for_orphan_banner :: proc(t: ^testing.T) {
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	base := panel_popover_height_for_data_rows(5, m)
+	grown := panel_popover_height_for_data_rows(5, m, true)
+	testing.expect_value(t, grown - base, m.orphan_banner_height + 4)
+}
+
+@(test)
+panel_orphan_banner_renders_with_kill_frozen_button :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	rows := panel_test_rows()
+	orphans := Orphan_Stopped_Summary{count = 3, total_memory_bytes = u64(2.4e9), oldest_age_seconds = 4 * 3600 + 12 * 60}
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+
+	scene := new(hw_interface.Scene)
+	defer {
+		hw_interface.scene_destroy(scene)
+		free(scene)
+	}
+
+	panel.scroll = hw_interface.scroll_area_init()
+	panel_compose_scene(scene, {m.panel_width, panel_popover_height_for_rows(rows, m, true)}, rows, .Popover, dark = false, now_s = 1.0, font_size = m.font_size, orphans = orphans)
+	testing.expect(t, !scene.overflow, "popover scene with orphans banner overflowed")
+	has_kill := false
+	for item in hw_interface.controls(scene) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Kill_Orphans) {
+			has_kill = true
+		}
+	}
+	testing.expect(t, has_kill, "orphans banner must register Kill Frozen button")
+
+	// Settings modal registers the auto-reap checkbox.
+	settings.open = true
+	settings.draft = config_defaults()
+	settings.texts[.Window] = "10"
+	settings.texts[.Interval] = "5"
+	defer {
+		settings.open = false
+		settings.texts[.Window] = ""
+		settings.texts[.Interval] = ""
+	}
+	panel_compose_scene(scene, {m.panel_width, m.settings_height}, nil, .Popover, dark = false, now_s = 2.0, font_size = m.font_size)
+	testing.expect(t, !scene.overflow, "settings scene with auto-reap checkbox overflowed")
+	has_reap := false
+	for item in hw_interface.controls(scene) {
+		if item.id == hw_interface.Id(Panel_Control_Id.Settings_Check_Auto_Reap_Orphans) {
+			has_reap = true
+		}
+	}
+	testing.expect(t, has_reap, "settings scene must register Settings_Check_Auto_Reap_Orphans")
+}

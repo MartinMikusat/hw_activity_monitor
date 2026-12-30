@@ -11,6 +11,7 @@ package activity_monitor
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:sync"
 import "core:time"
 import NS "core:sys/darwin/Foundation"
 import objc "core:sys/darwin/ObjectiveC"
@@ -54,6 +55,12 @@ Panel_Window :: struct {
 }
 
 panel_window: Panel_Window
+
+panel_visible_atomic: bool
+
+panel_is_visible :: proc() -> bool {
+	return sync.atomic_load(&panel_visible_atomic)
+}
 
 panel_add_method :: proc(class: objc.Class, name: cstring, imp: rawptr, types: cstring) -> bool {
 	return bool(objc.class_addMethod(class, objc.sel_registerName(name), auto_cast imp, types))
@@ -364,6 +371,7 @@ panel_window_show :: proc() {
 	panel_sync_size(force = true)
 	panel_window_position()
 	panel_window.visible = true
+	sync.atomic_store(&panel_visible_atomic, true)
 	panel_draw(force = true)
 	msg_void0(window, sel_registerName("makeKeyAndOrderFront:"))
 	panel_draw()
@@ -381,6 +389,7 @@ panel_window_hide :: proc() {
 	panel_window.pointer_down = false
 	panel_window.dragging_window = false
 	panel_window.visible = false
+	sync.atomic_store(&panel_visible_atomic, false)
 	hw_interface.display_link_set_paused(&panel_window.display_link, true)
 	msg_void_id(panel_window.window, sel_registerName("orderOut:"), nil)
 	if settings.open {

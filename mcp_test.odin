@@ -77,13 +77,17 @@ mcp_test_snapshot :: proc() -> Ipc_Snapshot {
 		},
 	}, context.temp_allocator)
 	processes := slice.clone([]Ipc_Process{
-		{pid = 101, name = "python3", detail = "train_model.py", cpu_percent = 115.0, gpu_percent = 5.0, memory_bytes = 1200 * (1 << 20), disk_write_bps = 2 * (1 << 20)},
-		{pid = 102, name = "python3", detail = "http_server.py", cpu_percent = 15.0, gpu_percent = 0.0, memory_bytes = 300 * (1 << 20), disk_write_bps = 0},
+		{pid = 101, ppid = 77, state = "R", start_unix = 1_700_000_000, name = "python3", detail = "train_model.py", cpu_percent = 115.0, gpu_percent = 5.0, memory_bytes = 1200 * (1 << 20), disk_write_bps = 2 * (1 << 20)},
+		{pid = 102, ppid = 1, state = "T", start_unix = 1_700_000_100, name = "python3", detail = "http_server.py", cpu_percent = 15.0, gpu_percent = 0.0, memory_bytes = 300 * (1 << 20), disk_write_bps = 0},
 		{pid = 201, name = "odin", detail = "build app", cpu_percent = 220.0, gpu_percent = 0.0, memory_bytes = 400 * (1 << 20), disk_write_bps = 40 * (1 << 20)},
 		{pid = 301, name = "MetalBench", detail = "render_loop", cpu_percent = 25.0, gpu_percent = 88.0, memory_bytes = 3000 * (1 << 20), disk_write_bps = 0},
 	}, context.temp_allocator)
 	episodes := slice.clone([]Ipc_Episode{
 		{kind = "cpu", name = "python3", sustained_seconds = 180, threshold_seconds = 300, alerted = false, cooldown_remaining_seconds = 0},
+	}, context.temp_allocator)
+	orphans := slice.clone([]Orphan_Stopped_Process{
+		{pid = 102, ppid = 1, name = "python3", detail = "http_server.py", memory_bytes = 300 * (1 << 20), start_unix = 1_700_000_100, age_seconds = 5400},
+		{pid = 401, ppid = 1, name = "vim", detail = "notes.txt", memory_bytes = 20 * (1 << 20), start_unix = 1_700_000_200, age_seconds = 9000},
 	}, context.temp_allocator)
 	return Ipc_Snapshot{
 		captured_unix     = mcp_now() - 3,
@@ -96,6 +100,7 @@ mcp_test_snapshot :: proc() -> Ipc_Snapshot {
 		groups            = groups,
 		processes         = processes,
 		active_episodes   = episodes,
+		orphaned_stopped  = {count = 2, total_memory_bytes = 320 * (1 << 20), oldest_age_seconds = 9000, processes = orphans},
 	}
 }
 
@@ -280,6 +285,77 @@ test_mcp_activity_current_filtering_and_sorting :: proc(t: ^testing.T) {
 	g5 := v5.(json.Object)["groups"].(json.Array)
 	testing.expect_value(t, len(g5), 1)
 	testing.expect_value(t, g5[0].(json.Object)["name"].(string), "MetalBench")
+}
+
+@(test)
+test_mcp_orphaned_stopped_current_process_and_alerts :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	log_file := fmt.tprintf("/tmp/hw_am_mcp_orphan_%d.jsonl", os.get_pid())
+	defer _ = os.remove(log_file)
+	now_iso := mcp_iso(mcp_now())
+	lines := strings.concatenate({
+		`{"time":"`, now_iso, `","event":"alert","kind":"orphaned_stopped","name":"python3","processes":2}`, "\n",
+		`{"time":"`, now_iso, `","event":"alert","kind":"cpu","name":"python3"}`, "\n",
+	}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(log_file, transmute([]byte)lines) == nil, "the log must save")
+
+	snap := mcp_test_snapshot()
+	rollup := mcp_test_rollup()
+	ctx := Mcp_Context{log_path_override = log_file, mock_snapshot = &snap, mock_rollup = &rollup}
+
+	// The PID filter narrows the groups; the orphan summary stays system-wide.
+	vc, errc := mcp_test_call_tool(t, &ctx, "activity_current", `{"pid":102}`)
+	defer json.destroy_value(vc)
+	testing.expect(t, !errc, "activity_current should succeed")
+	current := vc.(json.Object)
+	process := current["groups"].(json.Array)[0].(json.Object)["processes"].(json.Array)[0].(json.Object)
+	testing.expect_value(t, process["ppid"].(i64), i64(1))
+	testing.expect_value(t, process["state"].(string), "T")
+	testing.expect_value(t, process["start_unix"].(i64), i64(1_700_000_100))
+	orphaned := current["orphaned_stopped"].(json.Object)
+	testing.expect_value(t, orphaned["count"].(i64), i64(2))
+	testing.expect_value(t, orphaned["total_memory_bytes"].(i64), i64(320 * (1 << 20)))
+	testing.expect_value(t, mcp_num(orphaned, "total_memory_mb"), 320.0)
+	testing.expect_value(t, orphaned["oldest_age_seconds"].(i64), i64(9000))
+	rows := orphaned["processes"].(json.Array)
+	if testing.expect_value(t, len(rows), 2) {
+		row := rows[0].(json.Object)
+		testing.expect_value(t, row["pid"].(i64), i64(102))
+		testing.expect_value(t, row["ppid"].(i64), i64(1))
+		testing.expect_value(t, row["name"].(string), "python3")
+		testing.expect_value(t, row["detail"].(string), "http_server.py")
+		testing.expect_value(t, mcp_num(row, "memory_mb"), 300.0)
+		testing.expect_value(t, row["start_unix"].(i64), i64(1_700_000_100))
+		testing.expect_value(t, row["age_seconds"].(i64), i64(5400))
+	}
+
+	// An investigation keeps only the matching orphans and totals those.
+	vp, errp := mcp_test_call_tool(t, &ctx, "activity_process", `{"name":"HTTP_server"}`)
+	defer json.destroy_value(vp)
+	testing.expect(t, !errp, "activity_process should succeed")
+	matched := vp.(json.Object)["current"].(json.Object)["orphaned_stopped"].(json.Object)
+	testing.expect_value(t, matched["count"].(i64), i64(1))
+	testing.expect_value(t, mcp_num(matched, "total_memory_mb"), 300.0)
+	testing.expect_value(t, matched["oldest_age_seconds"].(i64), i64(5400))
+	testing.expect_value(t, len(matched["processes"].(json.Array)), 1)
+
+	vn, errn := mcp_test_call_tool(t, &ctx, "activity_process", `{"pid":101}`)
+	defer json.destroy_value(vn)
+	testing.expect(t, !errn, "activity_process by PID should succeed")
+	unmatched := vn.(json.Object)["current"].(json.Object)["orphaned_stopped"].(json.Object)
+	testing.expect_value(t, unmatched["count"].(i64), i64(0))
+	testing.expect_value(t, len(unmatched["processes"].(json.Array)), 0)
+
+	va, erra := mcp_test_call_tool(t, &ctx, "activity_alerts", `{"kind":"orphaned_stopped"}`)
+	defer json.destroy_value(va)
+	if testing.expect(t, !erra, "the orphaned_stopped kind must be accepted") {
+		alerts := va.(json.Object)
+		testing.expect_value(t, alerts["total_matching"].(i64), i64(1))
+		events := alerts["events"].(json.Array)
+		if testing.expect_value(t, len(events), 1) {
+			testing.expect_value(t, events[0].(json.Object)["kind"].(string), "orphaned_stopped")
+		}
+	}
 }
 
 @(test)

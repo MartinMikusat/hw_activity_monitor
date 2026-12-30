@@ -46,6 +46,13 @@ Config :: struct {
 	theme:               Theme,
 	row_order:           Row_Order,
 	font_size:           f64,
+
+	orphan_stopped_grace_seconds:       f64,
+	orphan_stopped_memory_mb:           f64,
+	orphan_stopped_count:               int,
+	orphan_stopped_auto_reap:           bool,
+	orphan_stopped_auto_reap_memory_mb: f64,
+	orphan_stopped_min_process_mb:      f64,
 }
 
 // Defaults are tuned for a single-core runaway like a forgotten demo window at
@@ -102,6 +109,13 @@ config_defaults :: proc() -> Config {
 		theme               = .System,
 		row_order           = .Live,
 		font_size           = FONT_SIZE_DEFAULT,
+
+		orphan_stopped_grace_seconds       = 900,
+		orphan_stopped_memory_mb           = 256,
+		orphan_stopped_count               = 5,
+		orphan_stopped_auto_reap           = false,
+		orphan_stopped_auto_reap_memory_mb = 512,
+		orphan_stopped_min_process_mb      = 32,
 	}
 }
 
@@ -164,6 +178,25 @@ config_validate :: proc(config: ^Config) {
 	}
 	config.sustained_seconds = clamp(config.sustained_seconds, 10, 86400)
 	config.cooldown_seconds = clamp(config.cooldown_seconds, 0, 86400)
+	defaults := config_defaults()
+	if config.orphan_stopped_grace_seconds <= 0 {
+		config.orphan_stopped_grace_seconds = defaults.orphan_stopped_grace_seconds
+	}
+	config.orphan_stopped_grace_seconds = clamp(config.orphan_stopped_grace_seconds, 60, 86400)
+	if config.orphan_stopped_memory_mb <= 0 {
+		config.orphan_stopped_memory_mb = 0
+	} else {
+		config.orphan_stopped_memory_mb = clamp(config.orphan_stopped_memory_mb, 16, 1048576)
+	}
+	config.orphan_stopped_count = clamp(config.orphan_stopped_count, 0, 10000)
+	if config.orphan_stopped_auto_reap_memory_mb <= 0 {
+		config.orphan_stopped_auto_reap_memory_mb = defaults.orphan_stopped_auto_reap_memory_mb
+	}
+	config.orphan_stopped_auto_reap_memory_mb = clamp(config.orphan_stopped_auto_reap_memory_mb, 64, 1048576)
+	if config.orphan_stopped_min_process_mb <= 0 {
+		config.orphan_stopped_min_process_mb = defaults.orphan_stopped_min_process_mb
+	}
+	config.orphan_stopped_min_process_mb = clamp(config.orphan_stopped_min_process_mb, 1, 1048576)
 	if config.font_size <= 0 {
 		config.font_size = FONT_SIZE_DEFAULT
 	} else {

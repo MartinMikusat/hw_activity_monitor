@@ -14,10 +14,10 @@ Query live and historical macOS process metrics directly through the `hw-activit
 
 ## Tool selection
 
-- **`activity_current`**: Live snapshot — total CPU %, groups ranked by urgency/CPU/memory/GPU/disk-write, 10-minute rolling trends (avg/peak CPU, memory growth/peak, disk write avg/peak), per-process rows with script/cwd/role `detail`, and active above-budget alert episodes. Filter with `name`, `pid`, `sort`, `limit`, `include_safelisted`, `min_cpu_percent`, or `min_memory_mb`.
+- **`activity_current`**: Live snapshot — total CPU %, groups ranked by urgency/CPU/memory/GPU/disk-write, 10-minute rolling trends (avg/peak CPU, memory growth/peak, disk write avg/peak), per-process rows with `pid`, `ppid`, `state`, script/cwd/role `detail`, active above-budget alert episodes, and `orphaned_stopped` summary (count, oldest age, pinned physical footprint, and PIDs of orphaned `T`-state processes). Filter with `name`, `pid`, `sort`, `limit`, `include_safelisted`, `min_cpu_percent`, or `min_memory_mb`.
 - **`activity_history`**: 8-hour one-minute-bucketed rollup covering active and recently exited process groups (CPU core-seconds, avg/peak CPU, avg/peak memory, total/peak disk writes, active minutes, optional per-minute `buckets`). Narrow lookback with `hours` (`0.05`–`8`), `name`, `active_only`, or `exited_only`.
 - **`activity_process`**: Single-call deep dive for one `name` substring or `pid` — combines live processes, 10-minute trend, active episodes, 8-hour per-minute timeline, and recent alerts.
-- **`activity_alerts`**: Recent runaway-process alerts (`cpu`, `memory`, `disk_write`) and daemon lifecycle events from the JSONL event log.
+- **`activity_alerts`**: Recent runaway-process alerts (`cpu`, `memory`, `disk_write`, `orphaned_stopped`) and daemon lifecycle events from the JSONL event log.
 - **`activity_config`**: Active alert budgets, sustained/cooldown durations, sampling interval, safelist, and daemon IPC reachability.
 
 ## Reading the output

@@ -19,23 +19,37 @@ Ipc_Test_Input :: struct {
 	trends:  []Group_Trend,
 	tracker: Tracker,
 	config:  Config,
+	orphans: Orphan_Stopped_Summary,
 }
 
 // ipc_test_input builds three groups in temporary storage: "leader" ranks first
 // on its window average, "writer" second on disk writes without a trend, and
-// "steady" last although its current CPU is the highest.
+// "steady" last although its current CPU is the highest. PID 10 is stopped and
+// orphaned.
 ipc_test_input :: proc() -> (input: Ipc_Test_Input) {
 	input.config = config_defaults()
 	input.config.theme = .Dark
 	input.config.row_order = .Stable
 
 	samples := make([]Process_Sample, 4, context.temp_allocator)
-	samples[0] = {pid = 10, name = "steady", detail = "app/worker.py", cpu_fraction = 0.5, gpu_fraction = 0.25, memory_bytes = 1 << 29}
-	samples[1] = {pid = 11, name = "steady", cpu_fraction = 0.25, gpu_fraction = 0.5, memory_bytes = 1 << 29}
+	samples[0] = {pid = 10, ppid = 1, state = .Stopped, start_unix = IPC_TEST_NOW_UNIX - 7200, name = "steady", detail = "app/worker.py", cpu_fraction = 0.5, gpu_fraction = 0.25, memory_bytes = 1 << 29}
+	samples[1] = {pid = 11, ppid = 500, state = .Running, start_unix = IPC_TEST_NOW_UNIX - 60, name = "steady", cpu_fraction = 0.25, gpu_fraction = 0.5, memory_bytes = 1 << 29}
 	samples[2] = {pid = 20, name = "leader", detail = "quote\"d", cpu_fraction = 0.25, memory_bytes = 1 << 20}
 	samples[3] = {pid = 30, name = "writer", memory_bytes = 1 << 20, disk_write_bps = 75 * IPC_TEST_MB}
 	input.samples = samples
 	input.groups = group_samples(samples)
+
+	orphans := make([]Orphan_Stopped_Process, 1, context.temp_allocator)
+	orphans[0] = {
+		pid          = 10,
+		ppid         = 1,
+		name         = "steady",
+		detail       = "app/worker.py",
+		memory_bytes = 1 << 29,
+		start_unix   = IPC_TEST_NOW_UNIX - 7200,
+		age_seconds  = 7200,
+	}
+	input.orphans = {count = 1, total_memory_bytes = 1 << 29, oldest_age_seconds = 7200, processes = orphans}
 
 	history := make([]History_Sample, 3, context.temp_allocator)
 	trends := make([]Group_Trend, 2, context.temp_allocator)
@@ -65,7 +79,7 @@ ipc_test_input :: proc() -> (input: Ipc_Test_Input) {
 test_ipc_build_snapshot_ranks_trends_and_episodes :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	input := ipc_test_input()
-	snap := ipc_build_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, tick_at(1000), IPC_TEST_NOW_UNIX)
+	snap := ipc_build_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, tick_at(1000), IPC_TEST_NOW_UNIX, orphans = input.orphans)
 	defer ipc_snapshot_destroy(&snap)
 
 	testing.expect_value(t, snap.captured_unix, IPC_TEST_NOW_UNIX)
@@ -107,12 +121,26 @@ test_ipc_build_snapshot_ranks_trends_and_episodes :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, snap.processes[0], Ipc_Process{
 		pid          = 10,
+		ppid         = 1,
+		state        = "T",
+		start_unix   = IPC_TEST_NOW_UNIX - 7200,
 		name         = "steady",
 		detail       = "app/worker.py",
 		cpu_percent  = 50,
 		gpu_percent  = 25,
 		memory_bytes = 1 << 29,
 	})
+	testing.expect_value(t, snap.processes[1].state, "R")
+	testing.expect_value(t, snap.processes[2].state, "?")
+
+	ipc_test_expect_orphans(t, snap.orphaned_stopped, input.orphans)
+	if len(snap.orphaned_stopped.processes) > 0 {
+		testing.expect(
+			t,
+			raw_data(snap.orphaned_stopped.processes) != raw_data(input.orphans.processes),
+			"the snapshot owns its orphan rows",
+		)
+	}
 
 	// Longest-running episode first.
 	testing.expect_value(t, snap.active_episodes[0], Ipc_Episode{
@@ -233,6 +261,17 @@ test_ipc_build_rollup_data_window_and_buckets :: proc(t: ^testing.T) {
 	testing.expect_value(t, tiny.total_groups, 1)
 }
 
+ipc_test_expect_orphans :: proc(t: ^testing.T, got, want: Orphan_Stopped_Summary) {
+	testing.expect_value(t, got.count, want.count)
+	testing.expect_value(t, got.total_memory_bytes, want.total_memory_bytes)
+	testing.expect_value(t, got.oldest_age_seconds, want.oldest_age_seconds)
+	if testing.expect_value(t, len(got.processes), len(want.processes)) {
+		for process, index in want.processes {
+			testing.expect_value(t, got.processes[index], process)
+		}
+	}
+}
+
 // ipc_test_expect_snapshot compares every field of two snapshots.
 ipc_test_expect_snapshot :: proc(t: ^testing.T, got, want: Ipc_Snapshot) {
 	testing.expect_value(t, got.captured_unix, want.captured_unix)
@@ -261,6 +300,12 @@ ipc_test_expect_snapshot :: proc(t: ^testing.T, got, want: Ipc_Snapshot) {
 	testing.expect_value(t, a.theme, b.theme)
 	testing.expect_value(t, a.row_order, b.row_order)
 	testing.expect_value(t, a.font_size, b.font_size)
+	testing.expect_value(t, a.orphan_stopped_grace_seconds, b.orphan_stopped_grace_seconds)
+	testing.expect_value(t, a.orphan_stopped_memory_mb, b.orphan_stopped_memory_mb)
+	testing.expect_value(t, a.orphan_stopped_count, b.orphan_stopped_count)
+	testing.expect_value(t, a.orphan_stopped_auto_reap, b.orphan_stopped_auto_reap)
+	testing.expect_value(t, a.orphan_stopped_auto_reap_memory_mb, b.orphan_stopped_auto_reap_memory_mb)
+	testing.expect_value(t, a.orphan_stopped_min_process_mb, b.orphan_stopped_min_process_mb)
 	if testing.expect_value(t, len(a.safelist), len(b.safelist)) {
 		for entry, index in b.safelist {
 			testing.expect_value(t, a.safelist[index], entry)
@@ -303,6 +348,7 @@ ipc_test_expect_snapshot :: proc(t: ^testing.T, got, want: Ipc_Snapshot) {
 			testing.expect_value(t, got.active_episodes[index], episode)
 		}
 	}
+	ipc_test_expect_orphans(t, got.orphaned_stopped, want.orphaned_stopped)
 }
 
 @(test)
@@ -321,7 +367,7 @@ test_ipc_socket_round_trip :: proc(t: ^testing.T) {
 
 	input := ipc_test_input()
 	now := tick_at(1000)
-	ipc_update_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, now, IPC_TEST_NOW_UNIX)
+	ipc_update_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, now, IPC_TEST_NOW_UNIX, input.orphans)
 
 	pid, version, captured_unix, ping_ok := ipc_client_ping(path)
 	defer delete(version)
@@ -330,12 +376,13 @@ test_ipc_socket_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, version, VERSION)
 	testing.expect_value(t, captured_unix, IPC_TEST_NOW_UNIX)
 
-	want := ipc_build_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, now, IPC_TEST_NOW_UNIX)
+	want := ipc_build_snapshot(input.groups, input.samples, input.trends, &input.tracker, input.config, 12.5, 8, now, IPC_TEST_NOW_UNIX, orphans = input.orphans)
 	defer ipc_snapshot_destroy(&want)
 	got, state_ok := ipc_client_query_state(path)
 	defer ipc_snapshot_destroy(&got)
 	if testing.expect(t, state_ok, "state must succeed") {
 		ipc_test_expect_snapshot(t, got, want)
+		ipc_test_expect_orphans(t, got.orphaned_stopped, input.orphans)
 	}
 
 	rollup, rollup_ok := ipc_client_query_rollup(hours = 2, path = path)

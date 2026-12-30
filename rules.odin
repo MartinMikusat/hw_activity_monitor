@@ -12,9 +12,33 @@ import "core:slice"
 import "core:strings"
 import "core:time"
 
+Process_State :: enum {
+	Unknown,
+	Idle,
+	Running,
+	Sleeping,
+	Stopped,
+	Zombie,
+}
+
+process_state_code :: proc(state: Process_State) -> string {
+	switch state {
+	case .Unknown:  return "?"
+	case .Idle:     return "I"
+	case .Running:  return "R"
+	case .Sleeping: return "S"
+	case .Stopped:  return "T"
+	case .Zombie:   return "Z"
+	}
+	return "?"
+}
+
 // One process measured for the current scan.
 Process_Sample :: struct {
 	pid:            i32,
+	ppid:           i32,
+	state:          Process_State,
+	start_unix:     i64,
 	name:           string,
 	detail:         string, // what it runs (script, helper role, working directory); empty when the name says it
 	cpu_fraction:   f64, // fraction of one core; exceeds 1.0 for multithreaded work
@@ -40,12 +64,16 @@ Policy :: struct {
 	sustained:      time.Duration,
 	cooldown:       time.Duration,
 	safelist:       []string, // substring match against the executable name
+	orphan_stopped_grace_seconds: f64,
+	orphan_stopped_memory_bytes:  u64,
+	orphan_stopped_count:         int,
 }
 
 Alert_Kind :: enum {
 	CPU,
 	Memory,
 	Disk_Write,
+	Orphaned_Stopped,
 }
 
 Alert :: struct {
@@ -119,6 +147,41 @@ Tracker :: struct {
 	episodes_cpu:        map[string]Episode, // keys are cloned and owned by the tracker
 	episodes_memory:     map[string]Episode,
 	episodes_disk_write: map[string]Episode,
+	orphan_alerted_at:   time.Tick,
+	orphan_alerted:      bool,
+}
+
+// Detection has already applied the age threshold. All qualifying processes
+// share one cooldown, independent of the per-name resource episodes.
+tracker_evaluate_orphaned_stopped :: proc(
+	tracker: ^Tracker,
+	summary: Orphan_Stopped_Summary,
+	now: time.Tick,
+	policy: Policy,
+) -> (alert: Alert, due: bool) {
+	memory_due := policy.orphan_stopped_memory_bytes > 0 && summary.total_memory_bytes >= policy.orphan_stopped_memory_bytes
+	count_due := policy.orphan_stopped_count > 0 && summary.count >= policy.orphan_stopped_count
+	if summary.count <= 0 || (!memory_due && !count_due) {
+		tracker.orphan_alerted = false
+		return {}, false
+	}
+	if tracker.orphan_alerted && time.tick_diff(tracker.orphan_alerted_at, now) < policy.cooldown {
+		return {}, false
+	}
+	tracker.orphan_alerted = true
+	tracker.orphan_alerted_at = now
+	alert = Alert{
+		kind         = .Orphaned_Stopped,
+		name         = "orphaned_stopped",
+		count        = summary.count,
+		memory_bytes = summary.total_memory_bytes,
+		sustained    = time.Duration(summary.oldest_age_seconds) * time.Second,
+		pids         = make([dynamic]i32, 0, len(summary.processes), context.temp_allocator),
+	}
+	for p in summary.processes {
+		append(&alert.pids, p.pid)
+	}
+	return alert, true
 }
 
 tracker_destroy :: proc(tracker: ^Tracker) {
@@ -294,6 +357,8 @@ alert_title :: proc(alert: Alert) -> string {
 		return "Runaway memory"
 	case .Disk_Write:
 		return "Runaway disk writes"
+	case .Orphaned_Stopped:
+		return "Frozen orphaned processes"
 	}
 	return "Runaway process"
 }
@@ -307,6 +372,8 @@ alert_kind_text :: proc(kind: Alert_Kind) -> string {
 		return "memory"
 	case .Disk_Write:
 		return "disk_write"
+	case .Orphaned_Stopped:
+		return "orphaned_stopped"
 	}
 	return "cpu"
 }
@@ -344,6 +411,15 @@ alert_description :: proc(alert: Alert) -> string {
 			alert.count == 1 ? "" : "es",
 			format_bytes_rate(alert.disk_write_bps),
 			time.duration_minutes(alert.sustained),
+			alert_pid_list(alert),
+		)
+	case .Orphaned_Stopped:
+		return fmt.tprintf(
+			"%d frozen orphaned process%s pinning %s memory (oldest %s; pids %s)",
+			alert.count,
+			alert.count == 1 ? "" : "es",
+			format_bytes(alert.memory_bytes),
+			format_duration_short(time.duration_seconds(alert.sustained)),
 			alert_pid_list(alert),
 		)
 	}
