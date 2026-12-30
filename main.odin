@@ -140,7 +140,7 @@ monitor_stop_worker :: proc() {
 	monitor.stopping = true
 	sync.cond_signal(&monitor.wake_cond)
 	deadline := time.tick_now()
-	for monitor.worker_running && time.tick_since(deadline) < 2 * time.Second {
+	for monitor.worker_running && time.tick_since(deadline) < 6 * time.Second {
 		_ = sync.cond_wait_with_timeout(&monitor.stopped_cond, &monitor.mutex, 200 * time.Millisecond)
 	}
 	sync.unlock(&monitor.mutex)
@@ -402,20 +402,22 @@ monitor_worker :: proc(_: ^thread.Thread) {
 }
 
 // run_headless keeps alerting without a status item; used only when the UI
-// cannot start.
+// cannot start. When stopping (e.g. an in-place update restart), wait for the
+// teardown thread to flush and call os.exit instead of returning from main().
 run_headless :: proc() {
 	sync.lock(&monitor.mutex)
 	monitor.worker_running = true
 	sync.unlock(&monitor.mutex)
-	defer {
-		sync.lock(&monitor.mutex)
-		monitor.worker_running = false
-		sync.cond_broadcast(&monitor.stopped_cond)
-		sync.unlock(&monitor.mutex)
-	}
 	for !monitor_is_stopping() {
 		interval := monitor_tick()
 		monitor_sleep_or_wake(interval)
+	}
+	sync.lock(&monitor.mutex)
+	monitor.worker_running = false
+	sync.cond_broadcast(&monitor.stopped_cond)
+	sync.unlock(&monitor.mutex)
+	for {
+		time.sleep(time.Second)
 	}
 }
 
@@ -463,6 +465,7 @@ monitor_tick :: proc() -> f64 {
 		monitor.config.safelist,
 		context.temp_allocator,
 		&monitor.orphan_tracker,
+		now,
 	)
 
 	reap_trigger := ""
@@ -489,6 +492,7 @@ monitor_tick :: proc() -> f64 {
 			monitor.config.safelist,
 			context.temp_allocator,
 			&monitor.orphan_tracker,
+			now,
 		)
 		if reap.killed > 0 || (reap_trigger == "manual" && reap.skipped > 0) {
 			monitor_log_orphan_reap(reap_trigger, reap)

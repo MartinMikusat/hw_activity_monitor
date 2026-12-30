@@ -6,6 +6,7 @@ import "core:slice"
 import "core:strings"
 import "core:sys/darwin"
 import "core:sys/posix"
+import "core:time"
 
 PROC_STATUS_STOPPED :: u32(4)
 
@@ -64,9 +65,10 @@ Orphan_Key :: struct {
 	start_unix: i64,
 }
 
-// When each stopped orphan was first seen stopped, in unix seconds.
+// When each stopped orphan was first seen stopped, on the monotonic clock so
+// system wall-clock jumps cannot bypass the grace period.
 Orphan_Tracker :: struct {
-	stopped_since: map[Orphan_Key]i64,
+	stopped_since: map[Orphan_Key]time.Tick,
 }
 
 orphan_tracker_destroy :: proc(tracker: ^Orphan_Tracker) {
@@ -94,8 +96,10 @@ orphan_stopped_detect :: proc(
 	safelist: []string,
 	allocator := context.allocator,
 	tracker: ^Orphan_Tracker = nil,
+	now_tick: time.Tick = {},
 ) -> Orphan_Stopped_Summary {
 	grace := i64(max(0.0, grace_seconds))
+	mono_now := now_tick._nsec != 0 ? now_tick : time.tick_now()
 	matches := make([dynamic]Orphan_Stopped_Process, 0, 0, context.temp_allocator)
 	defer delete(matches)
 	seen_stopped := make(map[Orphan_Key]struct{}, context.temp_allocator)
@@ -112,10 +116,10 @@ orphan_stopped_detect :: proc(
 			seen_stopped[key] = {}
 			since, known := tracker.stopped_since[key]
 			if !known {
-				since = now_unix
+				since = mono_now
 				tracker.stopped_since[key] = since
 			}
-			age = max(i64(0), now_unix - since)
+			age = i64(max(0.0, time.duration_seconds(time.tick_diff(since, mono_now))))
 		}
 		if age < grace {
 			continue
@@ -185,21 +189,20 @@ orphan_kill_verified :: proc(
 	min_process_bytes: u64,
 	safelist: []string,
 	tracker: ^Orphan_Tracker,
+	mono_now: time.Tick,
 ) -> (bytes: u64, killed: bool) {
 	if target.pid <= 1 || target.pid == i32(os.get_pid()) || target.start_unix <= 0 {
 		return 0, false
 	}
-	// The live start time must equal target.start_unix below, so it is a valid
-	// fallback for the age when nothing tracked the stop.
-	since := target.start_unix
 	if tracker != nil {
 		stopped_since, tracked := tracker.stopped_since[Orphan_Key{target.pid, target.start_unix}]
 		if !tracked {
 			return 0, false
 		}
-		since = stopped_since
-	}
-	if now_unix - since < grace {
+		if i64(max(0.0, time.duration_seconds(time.tick_diff(stopped_since, mono_now)))) < grace {
+			return 0, false
+		}
+	} else if now_unix - target.start_unix < grace {
 		return 0, false
 	}
 	pid := posix.pid_t(target.pid)
@@ -243,13 +246,15 @@ orphan_stopped_reap :: proc(
 	safelist: []string,
 	allocator := context.allocator,
 	tracker: ^Orphan_Tracker = nil,
+	now_tick: time.Tick = {},
 ) -> Orphan_Reap_Result {
 	res: Orphan_Reap_Result
 	grace := i64(max(0.0, grace_seconds))
+	mono_now := now_tick._nsec != 0 ? now_tick : time.tick_now()
 	pids := make([]i32, len(targets), context.temp_allocator)
 	defer delete(pids, context.temp_allocator)
 	for target in targets {
-		bytes, killed := orphan_kill_verified(target, now_unix, grace, min_process_bytes, safelist, tracker)
+		bytes, killed := orphan_kill_verified(target, now_unix, grace, min_process_bytes, safelist, tracker, mono_now)
 		if !killed {
 			res.skipped += 1
 			continue

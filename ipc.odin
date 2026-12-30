@@ -632,7 +632,7 @@ ipc_update_snapshot :: proc(
 	allocator := runtime.heap_allocator()
 	next := ipc_build_snapshot(groups, samples, trends, tracker, config, total_percent, cpu_cores, now, now_unix, allocator, orphans)
 	sync.lock(&ipc_state.mutex)
-	if ipc_state.closed {
+	if sync.atomic_load(&ipc_state.closed) {
 		sync.unlock(&ipc_state.mutex)
 		ipc_snapshot_destroy(&next, allocator)
 		return
@@ -783,7 +783,7 @@ ipc_start :: proc(path_override := "") -> bool {
 ipc_start_with_config :: proc(initial_config: Config, path_override := "") -> bool {
 	sync.lock(&ipc_state.lifecycle)
 	defer sync.unlock(&ipc_state.lifecycle)
-	ipc_state.closed = false
+	sync.atomic_store(&ipc_state.closed, false)
 	ipc_state.has_retry = false
 	return ipc_start_locked(initial_config, path_override)
 }
@@ -794,7 +794,7 @@ ipc_start_with_config :: proc(initial_config: Config, path_override := "") -> bo
 ipc_ensure_started :: proc(config: Config, path_override := "") {
 	sync.lock(&ipc_state.lifecycle)
 	defer sync.unlock(&ipc_state.lifecycle)
-	if ipc_state.server == nil && !ipc_state.closed {
+	if ipc_state.server == nil && !sync.atomic_load(&ipc_state.closed) {
 		if ipc_state.has_retry && time.tick_diff(ipc_state.last_retry_at, time.tick_now()) < IPC_RETRY_BACKOFF {
 			return // an overlapping daemon owns the socket; probe at most every 60s
 		}
@@ -949,7 +949,7 @@ ipc_stop :: proc() {
 	context.allocator = runtime.heap_allocator()
 	sync.lock(&ipc_state.lifecycle)
 	defer sync.unlock(&ipc_state.lifecycle)
-	ipc_state.closed = true
+	sync.atomic_store(&ipc_state.closed, true)
 	if ipc_state.server != nil {
 		sync.atomic_store(&ipc_state.stopping, true)
 		_ = posix.close(ipc_state.wake[1]) // the read end reports a hangup

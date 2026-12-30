@@ -61,7 +61,11 @@ fingerprint() {
 }
 
 process_ids_for_executable() {
-  ps -axo pid=,comm= | awk -v executable="$EXECUTABLE" '$2 == executable {print $1}'
+  ps -axo pid=,command= | awk -v executable="$EXECUTABLE" '
+    $2 == executable {
+      for (i = 3; i <= NF; i++) if ($i == "--mcp") next
+      print $1
+    }'
 }
 
 stop_pid() {
@@ -107,7 +111,11 @@ suspend_installed_app() {
   for app_dir in "$HOME/Applications/hw_activity_monitor.app" "/Applications/hw_activity_monitor.app"; do
     app_executable="$app_dir/Contents/MacOS/hw_activity_monitor"
     for app_pid in $(ps -axo pid=,command= |
-      awk -v executable="$app_executable" '$2 == executable {print $1}'); do
+      awk -v executable="$app_executable" '
+        $2 == executable {
+          for (i = 3; i <= NF; i++) if ($i == "--mcp") next
+          print $1
+        }'); do
       INSTALLED_APP_WAS_RUNNING=true
       if [ -z "$INSTALLED_APP_PATH" ]; then
         INSTALLED_APP_PATH=$app_dir

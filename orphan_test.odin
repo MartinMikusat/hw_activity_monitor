@@ -77,29 +77,30 @@ test_orphan_tracker_measures_time_stopped :: proc(t: ^testing.T) {
 	samples := []Process_Sample{
 		{pid = 20, ppid = 1, state = .Stopped, start_unix = now - 7200, name = "job", memory_bytes = 10},
 	}
-	detect :: proc(samples: []Process_Sample, now: i64, tracker: ^Orphan_Tracker) -> Orphan_Stopped_Summary {
-		return orphan_stopped_detect(samples, now, 900, nil, context.temp_allocator, tracker)
+	detect :: proc(samples: []Process_Sample, now: i64, mono_s: f64, tracker: ^Orphan_Tracker) -> Orphan_Stopped_Summary {
+		return orphan_stopped_detect(samples, now, 900, nil, context.temp_allocator, tracker, tick_at(mono_s))
 	}
-	testing.expect_value(t, detect(samples, now, nil).count, 1) // single scan: launch age
-	testing.expect_value(t, detect(samples, now, &tracker).count, 0)
-	testing.expect_value(t, detect(samples, now + 10, &tracker).count, 0)
-	testing.expect_value(t, detect(samples, now + 899, &tracker).count, 0)
-	summary := detect(samples, now + 900, &tracker)
+	testing.expect_value(t, detect(samples, now, 100, nil).count, 1) // single scan: launch age
+	testing.expect_value(t, detect(samples, now, 100, &tracker).count, 0)
+	// Advancing wall-clock time by an hour must not bypass the monotonic grace.
+	testing.expect_value(t, detect(samples, now + 3600, 110, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 3600, 999, &tracker).count, 0)
+	summary := detect(samples, now + 3600, 1000, &tracker)
 	testing.expect_value(t, summary.count, 1)
 	testing.expect_value(t, summary.oldest_age_seconds, i64(900))
 
 	samples[0].state = .Running
-	testing.expect_value(t, detect(samples, now + 910, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 910, 1010, &tracker).count, 0)
 	testing.expect_value(t, len(tracker.stopped_since), 0)
 	samples[0].state = .Stopped
-	testing.expect_value(t, detect(samples, now + 920, &tracker).count, 0)
-	testing.expect_value(t, detect(samples, now + 1819, &tracker).count, 0)
-	testing.expect_value(t, detect(samples, now + 1820, &tracker).count, 1)
+	testing.expect_value(t, detect(samples, now + 920, 1020, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 1819, 1919, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 1820, 1920, &tracker).count, 1)
 
 	samples[0].start_unix = now + 1821 // the pid was reused
-	testing.expect_value(t, detect(samples, now + 1830, &tracker).count, 0)
+	testing.expect_value(t, detect(samples, now + 1830, 1930, &tracker).count, 0)
 	testing.expect_value(t, len(tracker.stopped_since), 1)
-	testing.expect_value(t, detect(nil, now + 1840, &tracker).count, 0)
+	testing.expect_value(t, detect(nil, now + 1840, 1940, &tracker).count, 0)
 	testing.expect_value(t, len(tracker.stopped_since), 0)
 }
 
