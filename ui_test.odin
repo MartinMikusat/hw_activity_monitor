@@ -5,6 +5,7 @@ package activity_monitor
 import "core:strings"
 import "core:testing"
 import "core:time"
+import AK "vendor:darwin/AppKit"
 
 test_stats :: proc() -> Stat_Selection {
 	return {cpu = true, memory = true, window_cpu = true, window_memory = true}
@@ -84,7 +85,7 @@ test_ui_rows_carry_windowed_stats_and_sparkline :: proc(t: ^testing.T) {
 	rows := ui_build_rows(groups, samples, trends, test_options(5, 1, test_display()), context.temp_allocator)
 
 	testing.expect_value(t, rows[1].kind, Ui_Row_Kind.Group)
-	testing.expect_value(t, rows[1].window_cpu, "20%")
+	testing.expect_value(t, rows[1].window_cpu, "30%")
 	testing.expect_value(t, rows[1].window_memory, "+2.00 GB")
 	testing.expect_value(t, len(rows[1].spark), 2)
 	testing.expect_value(t, rows[1].spark[0], f32(10))
@@ -333,6 +334,51 @@ test_ui_order_appends_new_groups_and_prunes_stale :: proc(t: ^testing.T) {
 	_ = ui_order_rows(&order, with_new, tick_at(1200), 600*time.Second, context.temp_allocator)
 	testing.expect_value(t, ui_order_find(&order, "B"), -1)
 	testing.expect_value(t, len(order.groups), 2)
+}
+
+@(test)
+test_ui_order_compacts_stale_groups_preserving_order :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	order: Panel_Order
+	defer ui_order_destroy(&order)
+
+	base := []Ui_Row{
+		{kind = .Group, key = "A", rank = 1, name = "A"},
+		{kind = .Process, key = "A", pid = 1, rank = 1, name = "a1"},
+		{kind = .Group, key = "B", rank = 2, name = "B"},
+		{kind = .Process, key = "B", pid = 2, rank = 1, name = "b1"},
+		{kind = .Group, key = "C", rank = 3, name = "C"},
+		{kind = .Process, key = "C", pid = 3, rank = 1, name = "c1"},
+		{kind = .Group, key = "D", rank = 4, name = "D"},
+	}
+	_ = ui_order_rows(&order, base, tick_at(0), 600*time.Second, context.temp_allocator)
+
+	remaining := []Ui_Row{
+		{kind = .Group, key = "C", rank = 1, name = "C"},
+		{kind = .Process, key = "C", pid = 3, rank = 1, name = "c1"},
+		{kind = .Group, key = "A", rank = 2, name = "A"},
+		{kind = .Process, key = "A", pid = 1, rank = 1, name = "a1"},
+	}
+	// First tick without B/D records their absence; past grace they compact out.
+	_ = ui_order_rows(&order, remaining, tick_at(10), 600*time.Second, context.temp_allocator)
+	ordered := ui_order_rows(&order, remaining, tick_at(1200), 600*time.Second, context.temp_allocator)
+
+	testing.expect_value(t, len(order.groups), 2)
+	testing.expect_value(t, order.groups[0].name, "A")
+	testing.expect_value(t, order.groups[1].name, "C")
+	testing.expect_value(t, ordered[0].key, "A")
+	testing.expect_value(t, ordered[1].pid, i32(1))
+	testing.expect_value(t, ordered[2].key, "C")
+	testing.expect_value(t, ordered[3].pid, i32(3))
+}
+
+@(test)
+test_settings_key_ignores_command_and_control_shortcuts :: proc(t: ^testing.T) {
+	testing.expect(t, settings_text_input_blocked(AK.EventModifierFlags{.Command}), "Cmd+V/C/X must not insert text")
+	testing.expect(t, settings_text_input_blocked(AK.EventModifierFlags{.Control}), "Ctrl shortcuts must not insert text")
+	testing.expect(t, settings_text_input_blocked(AK.EventModifierFlags{.Command, .Shift}), "Cmd+Shift shortcuts must not insert text")
+	testing.expect(t, !settings_text_input_blocked(AK.EventModifierFlags{}), "plain typing must insert text")
+	testing.expect(t, !settings_text_input_blocked(AK.EventModifierFlags{.Shift}), "shifted typing must insert text")
 }
 
 @(test)

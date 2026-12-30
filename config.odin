@@ -129,9 +129,22 @@ config_load :: proc(config: ^Config, path: string) {
 	if read_err != nil {
 		return
 	}
-	if unmarshal_err := json.unmarshal(data, config); unmarshal_err != nil {
+	// Unmarshal into a scratch copy and commit only on success, so invalid
+	// JSON never leaves half-applied fields in the caller's config. A
+	// safelist allocated by a failed unmarshal is freed again; the caller's
+	// own safelist (the static defaults, or a previous load's) is untouched.
+	candidate := config^
+	if unmarshal_err := json.unmarshal(data, &candidate, allocator = context.allocator); unmarshal_err != nil {
 		fmt.eprintf("hw_activity_monitor: %s is not valid JSON: %v; using defaults\n", path, unmarshal_err)
+		if raw_data(candidate.safelist) != raw_data(config.safelist) {
+			for name in candidate.safelist {
+				delete(name, context.allocator)
+			}
+			delete(candidate.safelist, context.allocator)
+		}
+		return
 	}
+	config^ = candidate
 }
 
 config_validate :: proc(config: ^Config) {
@@ -182,8 +195,9 @@ CONFIG_JSON_OPTIONS :: json.Marshal_Options {
 }
 
 // config_save writes the whole config as JSON, creating the config directory
-// when it does not exist yet. The daemon reads the file at startup, so this is
-// also the durable record of a settings change.
+// when it does not exist yet, via a tmp file plus rename so a crash mid-write
+// never leaves a torn config behind. The daemon reads the file at startup, so
+// this is also the durable record of a settings change.
 config_save :: proc(config: Config, path: string) -> bool {
 	assert(path != "", "config path required")
 	_ = os.make_directory_all(filepath.dir(path))
@@ -191,5 +205,14 @@ config_save :: proc(config: Config, path: string) -> bool {
 	if marshal_err != nil {
 		return false
 	}
-	return os.write_entire_file(path, data) == nil
+	tmp_path := fmt.aprintf("%s.tmp", path, allocator = context.temp_allocator)
+	if err := os.write_entire_file(tmp_path, data); err != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	if err := os.rename(tmp_path, path); err != nil {
+		_ = os.remove(tmp_path)
+		return false
+	}
+	return true
 }

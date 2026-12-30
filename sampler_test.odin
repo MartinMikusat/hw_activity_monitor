@@ -1,7 +1,30 @@
 package activity_monitor
 
 import "core:math"
+import "core:sys/posix"
 import "core:testing"
+
+@(test)
+test_sampler_pid_reuse :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	sampler: Sampler
+	sampler.previous_native = make(map[posix.pid_t]Prev_Native, context.temp_allocator)
+	sampler.details = make(map[posix.pid_t]Detail_Entry, context.temp_allocator)
+	pid := posix.pid_t(42)
+	sampler.previous_native[pid] = Prev_Native{10, 20, 100}
+	sampler.details[pid] = Detail_Entry{name = "node", detail = "old.js", start_abstime = 100}
+	current := Prev_Native{30, 50, 100}
+	old, entry, cached := sampler_native_previous(&sampler, pid, current, "node")
+	testing.expect(t, cached && entry.detail == "old.js")
+	testing.expect_value(t, old.cpu_ticks, u64(10))
+	testing.expect_value(t, old.disk_write, u64(20))
+
+	current.start_abstime = 200
+	old, entry, cached = sampler_native_previous(&sampler, pid, current, "node")
+	testing.expect(t, !cached && entry.detail == "")
+	testing.expect_value(t, old.cpu_ticks, current.cpu_ticks)
+	testing.expect_value(t, old.disk_write, current.disk_write)
+}
 
 @(test)
 test_parse_ps_time :: proc(t: ^testing.T) {
@@ -44,6 +67,10 @@ test_parse_ps_output :: proc(t: ^testing.T) {
 `
 	rows := parse_ps_output(raw, context.temp_allocator)
 	defer free_all(context.temp_allocator)
+	wanted := make(map[posix.pid_t]struct{}, context.temp_allocator)
+	wanted[888] = {}
+	filtered := parse_ps_output(raw, context.temp_allocator, wanted)
+	testing.expect(t, len(filtered) == 1 && filtered[0].name == "mds_stores")
 
 	testing.expect_value(t, len(rows), 3)
 	if len(rows) == 3 {

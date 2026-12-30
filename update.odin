@@ -13,6 +13,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 import "core:time"
@@ -29,6 +30,14 @@ update_auto_enabled: bool
 // update_busy serializes checks: the hourly worker and the menu's manual check
 // must never stage and apply two updates at once.
 update_busy: bool
+
+// The menu's "Check for Updates" posts to one lazily started manual-check
+// worker instead of spawning a thread per click, so repeated clicks leak
+// nothing. update_manual_mutex makes the one-time start race-free, and the
+// semaphore hands each request to the worker in turn.
+update_manual_mutex: sync.Mutex
+update_manual_sema: sync.Sema
+update_manual_started: bool
 
 update_config :: proc() -> native_update.Config {
 	return {
@@ -112,6 +121,11 @@ update_check_and_install :: proc() {
 // SMAppService / Applications bundle case) it schedules `open -n` right after
 // exit so the new bundle launches automatically.
 update_restart :: proc(installed: string) {
+	// Hand the last rollup window and the agent socket back before the process
+	// goes away: an update must not cost the final minute of history or leave a
+	// socket file behind that the restarted daemon has to clean up.
+	ipc_stop()
+	monitor_flush_rollup()
 	target := fmt.tprintf("gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
 	process, start_err := os.process_start({command = {"/bin/launchctl", "kickstart", "-k", target}})
 	kickstarted := false
@@ -139,16 +153,33 @@ update_worker :: proc(_: ^thread.Thread) {
 	}
 }
 
-update_check_thread :: proc(_: ^thread.Thread) {
+update_manual_check_worker :: proc(_: ^thread.Thread) {
 	context = runtime.default_context()
-	update_check_and_install()
+	for {
+		sync.sema_wait(&update_manual_sema)
+		update_check_and_install()
+	}
 }
 
-// update_check_now starts one check on its own thread: the status menu's
-// "Check for Updates".
+// update_check_now requests one check from the status menu's "Check for
+// Updates". It never spawns a thread per click: the worker is started once and
+// woken through its semaphore, so clicking repeatedly leaks nothing.
 update_check_now :: proc() {
-	worker := thread.create(update_check_thread)
-	if worker != nil {
-		thread.start(worker)
+	if UPDATE_VERSION == "" || UPDATE_FEED_URL == "" || UPDATE_TEAM_ID == "" {
+		log_event(monitor.log, "update_skipped", "\"reason\":\"dev_build\"")
+		return
 	}
+	sync.lock(&update_manual_mutex)
+	if !update_manual_started {
+		worker := thread.create(update_manual_check_worker)
+		if worker == nil {
+			sync.unlock(&update_manual_mutex)
+			log_event(monitor.log, "update_skipped", "\"reason\":\"busy\"")
+			return
+		}
+		thread.start(worker)
+		update_manual_started = true
+	}
+	sync.unlock(&update_manual_mutex)
+	sync.sema_post(&update_manual_sema)
 }

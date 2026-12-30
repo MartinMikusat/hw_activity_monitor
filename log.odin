@@ -28,17 +28,12 @@ log_open :: proc() -> Log {
 	if join_err != nil {
 		return {}
 	}
+	_ = os.make_directory_all(filepath.dir(path))
 	file, open_err := os.open(path, {.Append, .Create, .Write})
 	if open_err != nil {
 		return Log{path = path}
 	}
 	return Log{file = file, path = path}
-}
-
-log_close :: proc(log: Log) {
-	if log.file != nil {
-		os.close(log.file)
-	}
 }
 
 // log_event appends one line: {"time":"...","event":"...",<fields>}. Fields are
@@ -59,8 +54,10 @@ log_event :: proc(log: Log, event: string, fields: string) {
 	strings.write_string(&builder, timestamp_iso8601(time.now()))
 	strings.write_string(&builder, "\",\"event\":")
 	strings.write_string(&builder, log_string(event))
-	strings.write_byte(&builder, ',')
-	strings.write_string(&builder, fields)
+	if fields != "" {
+		strings.write_byte(&builder, ',')
+		strings.write_string(&builder, fields)
+	}
 	strings.write_string(&builder, "}\n")
 	sync.lock(&log_mutex)
 	defer sync.unlock(&log_mutex)

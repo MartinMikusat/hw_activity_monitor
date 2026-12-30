@@ -131,6 +131,19 @@ panel_labels_line_up_with_their_columns :: proc(t: ^testing.T) {
 }
 
 @(test)
+panel_maximized_live_labels_match_data_row_inset :: proc(t: ^testing.T) {
+	m := panel_metrics_for(f32(FONT_SIZE_DEFAULT))
+	block := panel_compute_block_layout(10, 20, 1200, PANEL_CHART_MIN_ROWS, m)
+	labels_rect := hw_interface.Rect{block.rows_col.x, block.rows_col.y, block.rows_col.w, m.labels_height}
+	label_content := panel_row_content_rect(labels_rect)
+	row_content := panel_row_content_rect({block.rows_col.x, block.rows_col.y, block.rows_col.w, m.row_height})
+	testing.expect_value(t, label_content.x, block.rows_col.x + 6)
+	testing.expect_value(t, label_content.w, block.rows_col.w - 12)
+	testing.expect_value(t, label_content.x, row_content.x)
+	testing.expect_value(t, label_content.w, row_content.w)
+}
+
+@(test)
 panel_downsample_series_preserves_peak :: proc(t: ^testing.T) {
 	series: [120]f32
 	series[73] = 95.0

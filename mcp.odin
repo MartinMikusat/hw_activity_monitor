@@ -9,6 +9,9 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:path/filepath"
+import "core:sys/darwin"
+import "core:sys/posix"
 import "core:time"
 
 Mcp_Context :: struct {
@@ -186,29 +189,67 @@ mcp_dispatch :: proc(req_bytes: []byte, ctx: ^Mcp_Context) -> (string, bool) {
 
 MCP_MAX_REQUEST :: 8 << 20
 
+// Stands in for a request over the cap. It is not JSON, so the dispatcher
+// answers with a parse error and the session continues.
+MCP_OVERSIZED_REQUEST :: "oversized request"
+
+MCP_LENGTH_HEADER :: "Content-Length:"
+MCP_TYPE_HEADER :: "Content-Type:"
+
+mcp_has_header :: proc(line, key: string) -> bool {
+	return len(line) >= len(key) && strings.equal_fold(line[:len(key)], key)
+}
+
+// mcp_read_line reads one line without ever holding more than MCP_MAX_REQUEST
+// bytes of it. An oversized line is consumed to its newline and dropped. ok is
+// false at the end of input.
+mcp_read_line :: proc(reader: ^bufio.Reader) -> (line: string, oversized, ok: bool) {
+	buffer: [dynamic]byte
+	for {
+		chunk, err := bufio.reader_read_slice(reader, '\n')
+		if len(chunk) == 0 && err == nil do return "", oversized, false
+		if !oversized {
+			if len(buffer) + len(chunk) > MCP_MAX_REQUEST {
+				oversized = true
+				delete(buffer)
+				buffer = nil
+			} else {
+				append(&buffer, ..chunk)
+			}
+		}
+		if err == .Buffer_Full do continue
+		return string(buffer[:]), oversized, err == nil || oversized || len(buffer) > 0
+	}
+}
+
 mcp_frame_read :: proc(reader: ^bufio.Reader) -> (data: []byte, framed, ok: bool) {
 	for {
-		line, err := bufio.reader_read_string(reader, '\n')
-		if err != nil && len(line) == 0 do return nil, false, false
+		line, oversized, line_ok := mcp_read_line(reader)
+		if !line_ok do return nil, false, false
+		if oversized do return transmute([]byte)strings.clone(MCP_OVERSIZED_REQUEST), false, true
 		header := strings.trim_space(line)
 		if header == "" do continue
-		if header[0] == '{' || header[0] == '[' {
-			return transmute([]byte)header, false, len(header) <= MCP_MAX_REQUEST
+		if !mcp_has_header(header, MCP_LENGTH_HEADER) && !mcp_has_header(header, MCP_TYPE_HEADER) {
+			return transmute([]byte)header, false, true
 		}
-		key :: "Content-Length:"
 		length := -1
 		for {
-			if len(header) >= len(key) && strings.equal_fold(header[:len(key)], key) {
-				parsed_len, parsed := strconv.parse_int(strings.trim_space(header[len(key):]), 10)
-				if !parsed || parsed_len < 0 || parsed_len > MCP_MAX_REQUEST do return nil, true, false
+			if mcp_has_header(header, MCP_LENGTH_HEADER) {
+				parsed_len, parsed := strconv.parse_int(strings.trim_space(header[len(MCP_LENGTH_HEADER):]), 10)
+				if !parsed || parsed_len < 0 do return nil, true, false
 				length = parsed_len
 			}
-			extra, e := bufio.reader_read_string(reader, '\n')
-			if e != nil do return nil, true, false
+			extra, extra_oversized, extra_ok := mcp_read_line(reader)
+			if !extra_ok || extra_oversized do return nil, true, false
 			header = strings.trim_space(extra)
 			if header == "" do break
 		}
 		if length < 0 do return nil, true, false
+		if length > MCP_MAX_REQUEST {
+			_, discard_err := bufio.reader_discard(reader, length)
+			if discard_err != nil do return nil, true, false
+			return transmute([]byte)strings.clone(MCP_OVERSIZED_REQUEST), true, true
+		}
 		body := make([]byte, length)
 		for n := 0; n < length; {
 			count, e := bufio.reader_read(reader, body[n:])
@@ -303,6 +344,26 @@ mcp_scan :: proc(ctx: ^Mcp_Context) -> Ipc_Snapshot {
 	return snap
 }
 
+// mcp_live_groups counts running processes by executable name without measuring
+// them, so it needs no second scan. Only name, count, and pids are meaningful.
+mcp_live_groups :: proc() -> []Group_Sample {
+	count := darwin.proc_listallpids(nil, 0)
+	if count <= 0 do return nil
+	pids := make([]i32, int(count)+64, context.temp_allocator)
+	listed := darwin.proc_listallpids(raw_data(pids), i32(len(pids)*size_of(i32)))
+	if listed <= 0 do return nil
+	samples := make([dynamic]Process_Sample, 0, len(pids), context.temp_allocator)
+	path: [posix.PATH_MAX]byte
+	for pid in pids[:min(int(listed), len(pids))] {
+		if pid <= 0 do continue
+		length := darwin.proc_pidpath(posix.pid_t(pid), &path[0], u32(len(path)))
+		if length <= 0 do continue
+		name := filepath.base(string(path[:length]))
+		append(&samples, Process_Sample{pid = pid, name = strings.clone(name, context.temp_allocator)})
+	}
+	return group_samples(samples[:])
+}
+
 Mcp_Daemon_Status :: struct {
 	ipc_reachable:           bool,
 	socket_path:             string,
@@ -388,6 +449,14 @@ mcp_higher :: proc(a, b: Mcp_Ranked) -> bool {
 
 mcp_matches :: proc(value, lower_query: string) -> bool {
 	return lower_query == "" || strings.contains(strings.to_lower(value), lower_query)
+}
+
+// mcp_selected decides whether a history or alert row belongs in the reply. An
+// investigation with an empty query keeps only the resolved names.
+mcp_selected :: proc(name, lower_query: string, names: map[string]bool, investigate: bool) -> bool {
+	if names[name] do return true
+	if investigate && lower_query == "" do return false
+	return mcp_matches(name, lower_query)
 }
 
 mcp_live_score :: proc(g: Ipc_Group, sort: string) -> f64 {
@@ -578,12 +647,31 @@ mcp_live :: proc(ctx: ^Mcp_Context, args: json.Object, investigate: bool) -> str
 		groups          = groups[:],
 	})
 	if !investigate do return current
-	// A detail or PID can resolve to a completely different executable name.
-	// An unresolved PID must never broaden the search to every group.
-	filter := query
-	if pid != 0 || len(names) > 0 do filter = ""
-	history := mcp_history(ctx, args, names, true, filter)
-	alerts := mcp_alerts(ctx, args, names, true, filter)
+	history, alerts: string
+	if pid != 0 && len(names) == 0 {
+		// An unresolved PID has no name to look up, and must never broaden the
+		// search to every group.
+		now := mcp_now()
+		log_path := mcp_log_path(ctx)
+		history = mcp_json(Mcp_History_Reply{
+			source       = "not_queried",
+			now_unix     = now,
+			now_iso      = mcp_iso(now),
+			window_hours = clamp(mcp_num(args, "hours", 8), 0.05, 8),
+		})
+		alerts = mcp_json(Mcp_Alerts_Reply{log_path = log_path, exists = os.exists(log_path)})
+	} else {
+		// A detail or PID can resolve to a completely different executable name,
+		// so names always count. A name query also keeps exited groups it matches.
+		filter := query if pid == 0 else ""
+		live_groups := make([]Group_Sample, len(snap.groups))
+		for g, i in snap.groups {
+			live_groups[i].name = g.name
+			live_groups[i].count = g.count
+		}
+		history = mcp_history(ctx, args, names, true, filter, live_groups)
+		alerts = mcp_alerts(ctx, args, names, true, filter)
+	}
 	return strings.concatenate({`{"current":`, current, `,"history":`, history, `,"alerts":`, alerts, "}"})
 }
 
@@ -649,30 +737,54 @@ Mcp_History_Reply :: struct {
 	groups:                []Mcp_Rollup_Group_Out,
 }
 
-mcp_history :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool = nil, investigate := false, filter := "") -> string {
+// mcp_history reports minute rollups. An investigation keeps the groups listed in
+// names plus those matching filter. live_groups marks active groups when the
+// daemon is unreachable; without it the running processes are counted.
+mcp_history :: proc(
+	ctx: ^Mcp_Context,
+	args: json.Object,
+	names: map[string]bool = nil,
+	investigate := false,
+	filter := "",
+	live_groups: []Group_Sample = nil,
+) -> string {
 	hours := clamp(mcp_num(args, "hours", 8), 0.05, 8)
 	buckets := mcp_bool(args, "include_buckets", investigate)
 	name := filter if investigate else mcp_str(args, "name")
-	ipc_name := name
-	if investigate && ipc_name == "" && len(names) == 1 {
-		for only_name in names {
-			ipc_name = only_name
-		}
-	}
 	query := strings.to_lower(name)
 	sort := mcp_str(args, "sort", "urgency")
+	active_only := mcp_bool(args, "active_only")
+	exited_only := mcp_bool(args, "exited_only")
+	activity := ""
+	if active_only {
+		activity = "active"
+	} else if exited_only {
+		activity = "exited"
+	}
+	row_limit := 0 if investigate else mcp_limit(args, "limit", 25, 200)
+	bucket_limit := -1 if investigate || query != "" else 5
+	name_list := make([dynamic]string, 0, len(names))
+	for wanted in names do append(&name_list, wanted)
 	data: Ipc_Rollup_Data
 	live := true
 	if ctx.mock_rollup != nil {
 		data = ctx.mock_rollup^
 	} else {
-		data, live = ipc_client_query_rollup(hours, buckets, ipc_name, ctx.socket_path_override)
+		data, live = ipc_client_query_rollup(
+			hours, buckets, name, ctx.socket_path_override,
+			sort = sort, limit = row_limit, bucket_limit = bucket_limit, names = name_list[:], activity = activity,
+		)
 		if !live {
+			running := live_groups
+			if len(running) == 0 do running = mcp_live_groups()
 			r: Rollup
 			defer rollup_destroy(&r)
 			now := mcp_now()
 			rollup_load(&r, mcp_rollup_path(ctx), now)
-			data = ipc_build_rollup_data(&r, nil, now, mcp_load_config(ctx), hours, buckets, ipc_name)
+			data = ipc_build_rollup_data(
+				&r, running, now, mcp_load_config(ctx), hours, buckets, name,
+				sort = sort, limit = row_limit, bucket_limit = bucket_limit, names = name_list[:], activity = activity,
+			)
 		}
 	}
 	defer if ctx.mock_rollup == nil {
@@ -680,14 +792,13 @@ mcp_history :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool
 	}
 	matches: [dynamic]Mcp_Ranked
 	for g, i in data.groups {
-		if investigate && query == "" && !names[g.name] do continue
-		if !mcp_matches(g.name, query) do continue
-		if mcp_bool(args, "active_only") && !g.active do continue
-		if mcp_bool(args, "exited_only") && g.active do continue
+		if !mcp_selected(g.name, query, names, investigate) do continue
+		if active_only && !g.active do continue
+		if exited_only && g.active do continue
 		append(&matches, Mcp_Ranked{i, g.rank, mcp_history_score(g, sort)})
 	}
 	slice.sort_by(matches[:], mcp_higher)
-	limit := len(matches) if investigate else mcp_limit(args, "limit", 25, 200)
+	limit := len(matches) if investigate else row_limit
 	rows: [dynamic]Mcp_Rollup_Group_Out
 	for item, i in matches[:min(limit, len(matches))] {
 		g := data.groups[item.index]
@@ -747,6 +858,19 @@ mcp_history :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool
 
 // === Section: Append-only event log (mcp_alerts) ===
 
+// Reading backwards stops after this many consecutive events older than the
+// cutoff by more than the skew, which tolerates small clock corrections.
+MCP_ALERT_STALE_LIMIT :: 3
+MCP_ALERT_SKEW_SECONDS :: i64(60)
+
+Mcp_Alerts_Reply :: struct {
+	log_path:       string,
+	exists:         bool,
+	total_matching: int,
+	returned:       int,
+	events:         []json.Value,
+}
+
 mcp_alerts :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool = nil, investigate := false, filter := "") -> string {
 	path := mcp_log_path(ctx)
 	limit := mcp_limit(args, "limit", 50, 500)
@@ -755,10 +879,14 @@ mcp_alerts :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool 
 	if event == "" && mcp_bool(args, "alerts_only", true) do event = "alert"
 	kind := mcp_str(args, "kind")
 	query := filter if investigate else strings.to_lower(mcp_str(args, "name"))
-	cutoff := ""
+	cutoff, stale_cutoff: string
+	stale := 0
 	if hours := mcp_num(args, "since_hours"); hours > 0 {
 		// The daemon writes fixed-width UTC timestamps in chronological order.
-		cutoff = mcp_iso(mcp_now()-i64(min(hours*3600, f64(mcp_now()))))
+		now := mcp_now()
+		cutoff_unix := now - i64(min(hours*3600, f64(now)))
+		cutoff = mcp_iso(cutoff_unix)
+		stale_cutoff = mcp_iso(max(0, cutoff_unix-MCP_ALERT_SKEW_SECONDS))
 	}
 	raw, err := os.read_entire_file(path, context.allocator)
 	events := make([dynamic]json.Value, 0, limit)
@@ -771,22 +899,27 @@ mcp_alerts :: proc(ctx: ^Mcp_Context, args: json.Object, names: map[string]bool 
 		defer if !retained do json.destroy_value(value)
 		obj, ok := value.(json.Object)
 		if !ok || mcp_str(obj,"event") == "" do continue
+		if cutoff != "" {
+			moment := mcp_str(obj, "time")
+			if moment == "" do continue
+			stale = stale + 1 if moment < stale_cutoff else 0
+			if stale >= MCP_ALERT_STALE_LIMIT do break
+			if moment < cutoff do continue
+		}
 		if event != "" && event != "all" && mcp_str(obj,"event") != event do continue
 		if kind != "" && mcp_str(obj,"kind") != kind do continue
-		if cutoff != "" && mcp_str(obj,"time") < cutoff do continue
-		name := mcp_str(obj,"name")
-		if investigate && query == "" && !names[name] do continue
-		if !mcp_matches(name, query) do continue
+		if !mcp_selected(mcp_str(obj,"name"), query, names, investigate) do continue
 		total += 1
 		if len(events) < limit {
 			append(&events, value)
 			retained = true
 		}
 	}
-	return mcp_json(struct {
-		log_path: string,
-		exists: bool,
-		total_matching, returned: int,
-		events: []json.Value,
-	}{path, err == nil || os.exists(path), total, len(events), events[:]})
+	return mcp_json(Mcp_Alerts_Reply{
+		log_path       = path,
+		exists         = err == nil || os.exists(path),
+		total_matching = total,
+		returned       = len(events),
+		events         = events[:],
+	})
 }

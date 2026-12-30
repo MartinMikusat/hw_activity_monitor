@@ -2,8 +2,8 @@
 // per-process GPU utilization — task_info's task_gpu_utilisation is never
 // populated — but every Metal command queue creates an AGXDeviceUserClient
 // child of the GPU accelerator whose AppUsage entries carry accumulatedGPUTime,
-// cumulative GPU nanoseconds. Summed per pid and differenced between scans, it
-// gives GPU time since the last scan exactly the way CPU uses rusage deltas.
+// cumulative GPU nanoseconds. Difference each client before summing by pid
+// so clients appearing or disappearing cannot distort other clients' work.
 // World-readable: no sudo, no helper. The accelerator class is AGXAccelerator
 // on Apple Silicon; Intel Macs expose IntelAccelerator and get nothing, so the
 // map comes back empty there.
@@ -58,17 +58,32 @@ foreign iokit {
 	io_registry_entry_get_child_iterator :: proc(entry: IO_Object, plane: cstring, existing: ^IO_Iterator) -> darwin.kern_return_t ---
 	@(link_name = "IOIteratorNext")
 	io_iterator_next :: proc(iterator: IO_Iterator) -> IO_Object ---
+	@(link_name = "IORegistryEntryGetRegistryEntryID")
+	io_registry_entry_id :: proc(entry: IO_Object, entry_id: ^u64) -> darwin.kern_return_t ---
 	@(link_name = "IORegistryEntryCreateCFProperty")
 	io_registry_entry_create_cf_property :: proc(entry: IO_Object, key: CoreFoundation.TypeRef, allocator: rawptr, options: u32) -> CoreFoundation.TypeRef ---
 	@(link_name = "IOObjectRelease")
 	io_object_release :: proc(object: IO_Object) ---
 }
 
-// gpu_time_by_pid walks the GPU accelerator's user clients once and returns the
-// cumulative GPU nanoseconds for every pid that has ever submitted work. The
-// map belongs to the caller's allocator.
+Gpu_Client_Key :: struct {
+	entry_id: u64,
+	pid:      posix.pid_t,
+}
+
+// Snapshot totals can decrease when a client exits.
 gpu_time_by_pid :: proc(allocator := context.allocator) -> map[posix.pid_t]u64 {
+	clients := gpu_client_times(allocator)
+	defer delete(clients)
 	totals := make(map[posix.pid_t]u64, 0, allocator)
+	for key, ns in clients {
+		totals[key.pid] += ns
+	}
+	return totals
+}
+
+gpu_client_times :: proc(allocator := context.allocator) -> map[Gpu_Client_Key]u64 {
+	totals := make(map[Gpu_Client_Key]u64, 0, allocator)
 	matching := io_service_matching(GPU_ACCELERATOR_CLASS) // consumed by the lookup below
 	accelerators: IO_Iterator
 	if io_service_get_matching_services(0, matching, &accelerators) != 0 {
@@ -95,7 +110,8 @@ gpu_time_by_pid :: proc(allocator := context.allocator) -> map[posix.pid_t]u64 {
 			}
 			pid := gpu_client_pid(creator)
 			CoreFoundation.Release(creator)
-			if pid <= 0 {
+			entry_id: u64
+			if pid <= 0 || io_registry_entry_id(client, &entry_id) != 0 {
 				io_object_release(client)
 				continue
 			}
@@ -103,7 +119,7 @@ gpu_time_by_pid :: proc(allocator := context.allocator) -> map[posix.pid_t]u64 {
 			usage := io_registry_entry_create_cf_property(client, CoreFoundation.TypeRef(CoreFoundation.STR("AppUsage")), nil, 0)
 			if usage != nil {
 				if gpu_ns, ok := gpu_client_time(usage); ok {
-					totals[posix.pid_t(pid)] += gpu_ns
+					totals[Gpu_Client_Key{entry_id, posix.pid_t(pid)}] = gpu_ns
 				}
 				CoreFoundation.Release(usage)
 			}

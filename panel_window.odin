@@ -11,6 +11,7 @@ package activity_monitor
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:time"
 import NS "core:sys/darwin/Foundation"
 import objc "core:sys/darwin/ObjectiveC"
 import AK "vendor:darwin/AppKit"
@@ -40,8 +41,6 @@ Panel_Window :: struct {
 	controller:            ^NS.Object,
 	display_link:          hw_interface.Display_Link,
 	visible:               bool,
-	last_time:             f64,
-	has_time:              bool,
 	scroll_until:          f64,
 	pointer:               hw_interface.Point, // top-left origin in points
 	pointer_valid:         bool,
@@ -60,12 +59,16 @@ panel_add_method :: proc(class: objc.Class, name: cstring, imp: rawptr, types: c
 	return bool(objc.class_addMethod(class, objc.sel_registerName(name), auto_cast imp, types))
 }
 
+panel_clock_origin: time.Tick
+panel_clock_started: bool
+
 panel_now_s :: proc() -> f64 {
-	ts := hw_interface.display_link_timestamp(&panel_window.display_link)
-	if ts > 0 {
-		return ts
+	now := time.tick_now()
+	if !panel_clock_started {
+		panel_clock_origin = now
+		panel_clock_started = true
 	}
-	return 1.0
+	return time.duration_seconds(time.tick_diff(panel_clock_origin, now))
 }
 
 // panel_should_hide_on_resign_key reports whether losing key focus should
@@ -290,7 +293,19 @@ panel_window_position :: proc() {
 	if window == nil {
 		return
 	}
-	screen := AK.Screen.mainScreen()
+	screen: ^AK.Screen
+	if panel_docked || panel_window.docked_position_valid || panel_window.visible {
+		screen = cast(^AK.Screen)msg_id0(window, sel_registerName("screen"))
+	}
+	if screen == nil && ui_state.button != nil {
+		button_window := msg_id0(ui_state.button, sel_registerName("window"))
+		if button_window != nil {
+			screen = cast(^AK.Screen)msg_id0(button_window, sel_registerName("screen"))
+		}
+	}
+	if screen == nil {
+		screen = AK.Screen.mainScreen()
+	}
 	visible := screen != nil ? screen->visibleFrame() : panel_ns(0, 0, 1440, 900)
 
 	visible_min_x := f64(visible.origin.x)
@@ -342,13 +357,14 @@ panel_window_show :: proc() {
 	if window == nil {
 		return
 	}
-	ui_sort_now()
+	if ui_state.snapshot != nil && ui_state.snapshot.config.row_order == .Live {
+		ui_sort_now()
+	}
 	panel_apply_docked_window_style()
 	panel_sync_size(force = true)
 	panel_window_position()
 	panel_window.visible = true
-	panel_window.has_time = false
-	panel_draw()
+	panel_draw(force = true)
 	msg_void0(window, sel_registerName("makeKeyAndOrderFront:"))
 	panel_draw()
 	if panel_window.view != nil {
@@ -364,7 +380,6 @@ panel_window_hide :: proc() {
 	panel_window.pointer_valid = false
 	panel_window.pointer_down = false
 	panel_window.dragging_window = false
-	panel_window.has_time = false
 	panel_window.visible = false
 	hw_interface.display_link_set_paused(&panel_window.display_link, true)
 	msg_void_id(panel_window.window, sel_registerName("orderOut:"), nil)
@@ -389,9 +404,6 @@ panel_window_begin_scrolling :: proc() {
 // panel_tick redraws while neo animations or scroll settling are active, then
 // pauses the display link once settled.
 panel_tick :: proc(timestamp: f64) {
-	panel_window.last_time = timestamp
-	panel_window.has_time = true
-
 	panel_draw()
 
 	if !hw_interface.animations_active(&panel.scene) && timestamp >= panel_window.scroll_until {

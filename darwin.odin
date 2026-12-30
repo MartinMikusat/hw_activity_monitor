@@ -67,11 +67,6 @@ msg_void_id :: proc(receiver: Id, selector: Sel, argument: Id) {
 	send(receiver, selector, argument)
 }
 
-msg_id_id :: proc(receiver: Id, selector: Sel, argument: Id) -> Id {
-	send := transmute(proc "c" (Id, Sel, Id) -> Id)objc_send_address
-	return send(receiver, selector, argument)
-}
-
 msg_id_id_id :: proc(receiver: Id, selector: Sel, a, b, c: Id) -> Id {
 	send := transmute(proc "c" (Id, Sel, Id, Id, Id) -> Id)objc_send_address
 	return send(receiver, selector, a, b, c)
@@ -128,11 +123,6 @@ msg_id_f64_f64 :: proc(receiver: Id, selector: Sel, first, second: f64) -> Id {
 	return send(receiver, selector, first, second)
 }
 
-msg_id_id_u :: proc(receiver: Id, selector: Sel, first: Id, second: uint) -> Id {
-	send := transmute(proc "c" (Id, Sel, Id, uint) -> Id)objc_send_address
-	return send(receiver, selector, first, second)
-}
-
 msg_size_0 :: proc(receiver: Id, selector: Sel) -> Size {
 	send := transmute(proc "c" (Id, Sel) -> Size)objc_send_address
 	return send(receiver, selector)
@@ -158,11 +148,6 @@ msg_void_f64 :: proc(receiver: Id, selector: Sel, value: f64) {
 	send(receiver, selector, value)
 }
 
-msg_void_size :: proc(receiver: Id, selector: Sel, value: Size) {
-	send := transmute(proc "c" (Id, Sel, Size))objc_send_address
-	send(receiver, selector, value)
-}
-
 msg_point_0 :: proc(receiver: Id, selector: Sel) -> Point {
 	send := transmute(proc "c" (Id, Sel) -> Point)objc_send_address
 	return send(receiver, selector)
@@ -173,25 +158,15 @@ msg_void_point :: proc(receiver: Id, selector: Sel, value: Point) {
 	send(receiver, selector, value)
 }
 
-msg_id_rect :: proc(receiver: Id, selector: Sel, value: Rect) -> Id {
-	send := transmute(proc "c" (Id, Sel, Rect) -> Id)objc_send_address
-	return send(receiver, selector, value)
-}
-
-msg_void_rect :: proc(receiver: Id, selector: Sel, value: Rect) {
-	send := transmute(proc "c" (Id, Sel, Rect))objc_send_address
-	send(receiver, selector, value)
-}
-
-msg_bool_0 :: proc(receiver: Id, selector: Sel) -> bool {
-	send := transmute(proc "c" (Id, Sel) -> bool)objc_send_address
-	return send(receiver, selector)
-}
-
 msg_u64_0 :: proc(receiver: Id, selector: Sel) -> u64 {
 	send := transmute(proc "c" (Id, Sel) -> u64)objc_send_address
 	return send(receiver, selector)
 }
+
+// A struct-returning objc_msgSend is only correct for the AArch64 calling
+// convention: on x86_64 the returned Rect would be read from the wrong place.
+// Fail the build instead of reading garbage if someone cross-compiles.
+#assert(ODIN_ARCH == .arm64, "darwin.odin Rect objc_msgSend assumes arm64 ABI")
 
 msg_rect_0 :: proc(receiver: Id, selector: Sel) -> Rect {
 	send := transmute(proc "c" (Id, Sel) -> Rect)objc_send_address
@@ -206,11 +181,6 @@ msg_rect_rect :: proc(receiver: Id, selector: Sel, value: Rect) -> Rect {
 msg_rect_rect_id :: proc(receiver: Id, selector: Sel, value: Rect, view: Id) -> Rect {
 	send := transmute(proc "c" (Id, Sel, Rect, Id) -> Rect)objc_send_address
 	return send(receiver, selector, value, view)
-}
-
-msg_void_rect_id_i :: proc(receiver: Id, selector: Sel, rect: Rect, view: Id, edge: int) {
-	send := transmute(proc "c" (Id, Sel, Rect, Id, int))objc_send_address
-	send(receiver, selector, rect, view, edge)
 }
 
 nsstring :: proc(value: string) -> Id {

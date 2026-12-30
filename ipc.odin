@@ -22,9 +22,20 @@ import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 import "core:time"
+import "core:unicode"
 
-IPC_REQUEST_MAX_BYTES :: 4096
+foreign import ipc_system "system:System"
+foreign ipc_system {
+	flock :: proc(fd: posix.FD, operation: c.int) -> c.int ---
+}
+
+IPC_LOCK_EX :: c.int(2)
+IPC_LOCK_NB :: c.int(4)
+
+IPC_REQUEST_MAX_BYTES :: 64 * 1024 // room for a few thousand names
 IPC_TIMEOUT_SECONDS :: 2
+IPC_EXCHANGE_DEADLINE :: 2 * time.Second // whole exchange: request and reply
+IPC_SEND_CHUNK :: 64 * 1024
 IPC_LISTEN_BACKLOG :: 16
 IPC_PATH_LIMIT :: 103 // sun_path is 104 bytes including the NUL
 IPC_MIN_HOURS :: 0.05
@@ -133,7 +144,12 @@ Ipc_Request :: struct {
 	op:              string,
 	hours:           f64,
 	include_buckets: bool,
-	name:            string,
+	name:            string, // substring; a group matches name or names
+	names:           []string, // exact names
+	activity:        string, // "", "active", or "exited"
+	sort:            string,
+	limit:           int, // 0 returns every group
+	bucket_limit:    int, // groups that carry buckets; negative means all
 }
 
 Ipc_Pong :: struct {
@@ -146,14 +162,32 @@ Ipc_Pong :: struct {
 // Ipc_State is process-wide. Everything it owns lives on the heap allocator,
 // because the worker, the server thread, and the main thread all touch it.
 Ipc_State :: struct {
-	mutex:        sync.Mutex, // guards snapshot and has_snapshot
-	snapshot:     Ipc_Snapshot,
-	has_snapshot: bool,
-	stopping:     bool, // atomic
-	server:       ^thread.Thread,
-	listen_fd:    posix.FD,
-	wake:         [2]posix.FD, // pipe that ends the server's poll
-	path:         string,
+	mutex:          sync.Mutex, // guards the snapshot, initial_config, and client fields
+	snapshot:       Ipc_Snapshot,
+	has_snapshot:   bool,
+	initial_config: Config, // budgets until the first snapshot; owns its safelist
+	client_fd:      posix.FD, // connection being served, valid while has_client
+	has_client:     bool,
+	stopping:       bool, // atomic
+
+	// Taken before mutex. Guards everything below against a start on the worker
+	// racing a stop on the main thread.
+	lifecycle:      sync.Mutex,
+	server:         ^thread.Thread,
+	listen_fd:      posix.FD,
+	lock_fd:        posix.FD, // holds the exclusive flock on <path>.lock
+	wake:           [2]posix.FD, // pipe that ends the server's poll
+	path:           string,
+	closed:         bool, // ipc_stop was called; ipc_ensure_started must not revive it
+	refusal_logged: bool,
+}
+
+// Ipc_Exchange is one connection with its total time budget.
+@(private="file")
+Ipc_Exchange :: struct {
+	fd:       posix.FD,
+	deadline: time.Tick,
+	server:   bool, // also give up when ipc_stop begins
 }
 
 ipc_state: Ipc_State
@@ -365,10 +399,20 @@ ipc_build_snapshot :: proc(
 	return snap
 }
 
+@(private="file")
+Ipc_Rollup_Work :: struct {
+	group: Ipc_Rollup_Group, // name is borrowed from entry
+	entry: ^Rollup_Entry,
+	score: f64,
+}
+
 // ipc_build_rollup_data summarizes the last `hours` of the rollup, ranked by
-// the same urgency as rollup_build_rows. The group counts cover the whole
-// window even when name_filter narrows the returned groups. The caller holds
-// the rollup's mutex; free the result with ipc_rollup_data_destroy.
+// the same urgency as rollup_build_rows. The group counts and ranks cover the
+// whole window even when filters narrow the returned groups. A group passes when
+// it contains name_filter or is listed in names; both empty means every group.
+// Buckets are copied only for the first bucket_limit returned groups (all when
+// negative). The caller holds the rollup's mutex; free the result with
+// ipc_rollup_data_destroy.
 ipc_build_rollup_data :: proc(
 	r: ^Rollup,
 	live_groups: []Group_Sample,
@@ -378,6 +422,11 @@ ipc_build_rollup_data :: proc(
 	include_buckets: bool,
 	name_filter: string,
 	allocator := context.allocator,
+	sort := "urgency",
+	limit := 0,
+	bucket_limit := -1,
+	names: []string = nil,
+	activity := "",
 ) -> Ipc_Rollup_Data {
 	window_hours := hours <= 0 ? IPC_MAX_HOURS : clamp(hours, IPC_MIN_HOURS, IPC_MAX_HOURS)
 	window_seconds := i64(window_hours * 3600.0)
@@ -401,8 +450,15 @@ ipc_build_rollup_data :: proc(
 		live_by_name[group.name] = group.count
 	}
 	filter := strings.to_lower(name_filter, context.temp_allocator)
+	wanted := make(map[string]bool, len(names), context.temp_allocator)
+	defer delete(wanted)
+	for name in names {
+		wanted[name] = true
+	}
+	lower := strings.builder_make(context.temp_allocator)
+	defer strings.builder_destroy(&lower)
 
-	groups := make([dynamic]Ipc_Rollup_Group, 0, len(r.entries), context.temp_allocator)
+	groups := make([dynamic]Ipc_Rollup_Work, 0, len(r.entries), context.temp_allocator)
 	defer delete(groups)
 	oldest_minute: i64
 	has_oldest := false
@@ -443,63 +499,105 @@ ipc_build_rollup_data :: proc(
 			data.exited_groups += 1
 			group.last_seen_ago_seconds = max(i64(0), now_minute - last_minute)
 		}
-		if filter != "" && !strings.contains(strings.to_lower(entry.name, context.temp_allocator), filter) {
-			continue
-		}
-
 		if total_samples > 0 {
 			group.cpu_avg_percent = cpu_sum / f64(total_samples)
 			group.memory_avg_bytes = u64(mem_sum / f64(total_samples))
 		}
-		group.name = strings.clone(entry.name, allocator)
-		if include_buckets {
-			group.buckets = make([]Ipc_Rollup_Bucket, group.active_minutes, allocator)
-			next := 0
-			for b in entry.buckets {
-				if b.minute < cutoff_minute || b.minute > latest_minute {
-					continue
-				}
-				group.buckets[next] = Ipc_Rollup_Bucket {
-					minute            = b.minute,
-					samples           = b.samples,
-					cpu_avg           = b.samples > 0 ? b.cpu_sum / f64(b.samples) : 0,
-					cpu_peak          = b.cpu_peak,
-					cpu_seconds       = b.cpu_seconds,
-					memory_avg_bytes  = b.samples > 0 ? u64(b.mem_sum / f64(b.samples)) : 0,
-					memory_peak_bytes = b.mem_peak,
-					disk_write_bytes  = b.disk_write_bytes,
-					disk_write_peak   = b.disk_write_peak,
-				}
-				next += 1
-			}
-		}
-		append(&groups, group)
+		group.name = entry.name
+		append(&groups, Ipc_Rollup_Work{group = group, entry = entry})
 	}
 
 	if has_oldest {
 		data.recorded_span_seconds = clamp(now_minute - oldest_minute + ROLLUP_BUCKET_SECONDS, i64(60), window_seconds)
 		span := f64(data.recorded_span_seconds)
-		for &group in groups {
-			effective_cpu := (group.cpu_seconds / span) * 100.0
-			effective_write_bps := f64(group.disk_write_bytes) / span
-			group.urgency = ui_group_urgency(effective_cpu, group.memory_peak_bytes, config, effective_write_bps)
+		for &work in groups {
+			effective_cpu := (work.group.cpu_seconds / span) * 100.0
+			effective_write_bps := f64(work.group.disk_write_bytes) / span
+			work.group.urgency = ui_group_urgency(effective_cpu, work.group.memory_peak_bytes, config, effective_write_bps)
 		}
 	}
-	slice.sort_by(groups[:], proc(a, b: Ipc_Rollup_Group) -> bool {
-		if a.urgency != b.urgency {
-			return a.urgency > b.urgency
+	slice.sort_by(groups[:], proc(a, b: Ipc_Rollup_Work) -> bool {
+		if a.group.urgency != b.group.urgency {
+			return a.group.urgency > b.group.urgency
 		}
-		if a.cpu_seconds != b.cpu_seconds {
-			return a.cpu_seconds > b.cpu_seconds
+		if a.group.cpu_seconds != b.group.cpu_seconds {
+			return a.group.cpu_seconds > b.group.cpu_seconds
 		}
-		return a.name < b.name
+		return a.group.name < b.group.name
 	})
-	data.groups = make([]Ipc_Rollup_Group, len(groups), allocator)
-	for group, index in groups {
+
+	// Rank every group first, then compact the matching ones to the front.
+	kept := 0
+	for index in 0 ..< len(groups) {
+		work := groups[index]
+		work.group.rank = index + 1
+		if (activity == "active" && !work.group.active) || (activity == "exited" && work.group.active) {
+			continue
+		}
+		if filter != "" || len(names) > 0 {
+			matched := wanted[work.group.name]
+			if !matched && filter != "" {
+				strings.builder_reset(&lower)
+				for character in work.group.name {
+					strings.write_rune(&lower, unicode.to_lower(character))
+				}
+				matched = strings.contains(strings.to_string(lower), filter)
+			}
+			if !matched {
+				continue
+			}
+		}
+		work.score = mcp_history_score(work.group, sort)
+		groups[kept] = work
+		kept += 1
+	}
+	selected := groups[:kept]
+	slice.sort_by(selected, proc(a, b: Ipc_Rollup_Work) -> bool {
+		if a.score != b.score {
+			return a.score > b.score
+		}
+		return a.group.rank < b.group.rank
+	})
+	if limit > 0 && limit < len(selected) {
+		selected = selected[:limit]
+	}
+
+	data.groups = make([]Ipc_Rollup_Group, len(selected), allocator)
+	for work, index in selected {
+		group := work.group
+		group.name = strings.clone(work.group.name, allocator)
+		if include_buckets && (bucket_limit < 0 || index < bucket_limit) {
+			group.buckets = ipc_copy_buckets(work.entry, group.active_minutes, cutoff_minute, latest_minute, allocator)
+		}
 		data.groups[index] = group
-		data.groups[index].rank = index + 1
 	}
 	return data
+}
+
+// ipc_copy_buckets copies the entry's buckets inside the window; count is how
+// many there are.
+@(private="file")
+ipc_copy_buckets :: proc(entry: ^Rollup_Entry, count: int, cutoff_minute, latest_minute: i64, allocator: runtime.Allocator) -> []Ipc_Rollup_Bucket {
+	out := make([]Ipc_Rollup_Bucket, count, allocator)
+	next := 0
+	for b in entry.buckets {
+		if b.minute < cutoff_minute || b.minute > latest_minute {
+			continue
+		}
+		out[next] = Ipc_Rollup_Bucket {
+			minute            = b.minute,
+			samples           = b.samples,
+			cpu_avg           = b.samples > 0 ? b.cpu_sum / f64(b.samples) : 0,
+			cpu_peak          = b.cpu_peak,
+			cpu_seconds       = b.cpu_seconds,
+			memory_avg_bytes  = b.samples > 0 ? u64(b.mem_sum / f64(b.samples)) : 0,
+			memory_peak_bytes = b.mem_peak,
+			disk_write_bytes  = b.disk_write_bytes,
+			disk_write_peak   = b.disk_write_peak,
+		}
+		next += 1
+	}
+	return out
 }
 
 // ipc_update_snapshot publishes one tick's measurements to the server thread,
@@ -560,7 +658,6 @@ ipc_set_close_on_exec :: proc(fd: posix.FD) {
 }
 
 // ipc_connect opens a configured client connection; the caller closes it.
-@(private="file")
 ipc_connect :: proc(path: string) -> (fd: posix.FD, err: posix.Errno, ok: bool) {
 	addr, addr_ok := ipc_sockaddr(path)
 	if !addr_ok {
@@ -579,14 +676,48 @@ ipc_connect :: proc(path: string) -> (fd: posix.FD, err: posix.Errno, ok: bool) 
 	return fd, {}, true
 }
 
+// ipc_wait blocks until the socket is ready. It returns false once the deadline
+// has passed or, for the server's side, once ipc_stop has begun.
 @(private="file")
-ipc_send_all :: proc(fd: posix.FD, data: []u8) -> bool {
+ipc_wait :: proc(exchange: Ipc_Exchange, writing: bool) -> bool {
+	for {
+		if exchange.server && sync.atomic_load(&ipc_state.stopping) {
+			return false
+		}
+		remaining := time.tick_diff(time.tick_now(), exchange.deadline)
+		if remaining <= 0 {
+			return false
+		}
+		poll_fd := posix.pollfd{fd = exchange.fd}
+		if writing {
+			poll_fd.events = {.OUT}
+		} else {
+			poll_fd.events = {.IN}
+		}
+		ready := posix.poll(&poll_fd, 1, c.int(remaining / time.Millisecond) + 1)
+		if ready > 0 {
+			return true // a hangup is ready too; the next call reports it
+		}
+		if ready < 0 && posix.errno() != .EINTR {
+			return false
+		}
+	}
+}
+
+@(private="file")
+ipc_send_all :: proc(exchange: Ipc_Exchange, data: []u8) -> bool {
 	sent := 0
 	for sent < len(data) {
-		remaining := len(data) - sent
-		n := posix.send(fd, &data[sent], c.size_t(remaining), {})
-		if n < 0 && posix.errno() == .EINTR {
-			continue
+		if !ipc_wait(exchange, true) {
+			return false
+		}
+		size := min(len(data) - sent, IPC_SEND_CHUNK)
+		n := posix.send(exchange.fd, &data[sent], c.size_t(size), {})
+		if n < 0 {
+			err := posix.errno()
+			if err == .EINTR || err == .EAGAIN {
+				continue
+			}
 		}
 		if n <= 0 {
 			return false
@@ -598,31 +729,83 @@ ipc_send_all :: proc(fd: posix.FD, data: []u8) -> bool {
 
 // ipc_send_reply marshals value as one JSON line.
 @(private="file")
-ipc_send_reply :: proc(fd: posix.FD, value: any) {
+ipc_send_reply :: proc(exchange: Ipc_Exchange, value: any) {
 	data, marshal_err := json.marshal(value, IPC_JSON_OPTIONS, context.temp_allocator)
 	if marshal_err != nil {
-		ipc_send_error(fd, "marshal_failed")
+		ipc_send_error(exchange, "marshal_failed")
 		return
 	}
-	if ipc_send_all(fd, data) {
-		ipc_send_all(fd, []u8{'\n'})
+	if ipc_send_all(exchange, data) {
+		ipc_send_all(exchange, []u8{'\n'})
 	}
 }
 
 // ipc_send_error replies with an error object; code is a plain identifier, so
 // it needs no escaping.
 @(private="file")
-ipc_send_error :: proc(fd: posix.FD, code: string) {
+ipc_send_error :: proc(exchange: Ipc_Exchange, code: string) {
 	builder := strings.builder_make(context.temp_allocator)
 	strings.write_string(&builder, `{"error":"`)
 	strings.write_string(&builder, code)
 	strings.write_string(&builder, "\"}\n")
-	ipc_send_all(fd, builder.buf[:])
+	ipc_send_all(exchange, builder.buf[:])
 }
 
-// ipc_start listens on the daemon socket and serves it from a background
-// thread. It returns false when another daemon already answers on the path.
+// ipc_start is ipc_start_with_config with the default budgets.
 ipc_start :: proc(path_override := "") -> bool {
+	return ipc_start_with_config(config_defaults(), path_override)
+}
+
+// ipc_start_with_config listens on the daemon socket and serves it from a
+// background thread. It returns false when another daemon owns the path.
+// initial_config is copied; it supplies the budgets until the first snapshot.
+ipc_start_with_config :: proc(initial_config: Config, path_override := "") -> bool {
+	sync.lock(&ipc_state.lifecycle)
+	defer sync.unlock(&ipc_state.lifecycle)
+	ipc_state.closed = false
+	return ipc_start_locked(initial_config, path_override)
+}
+
+// ipc_ensure_started retries a start that failed, for example because the
+// previous daemon had not exited yet. It is cheap when the server runs, and does
+// nothing after ipc_stop, so a tick cannot revive the socket during quit.
+ipc_ensure_started :: proc(config: Config, path_override := "") {
+	sync.lock(&ipc_state.lifecycle)
+	defer sync.unlock(&ipc_state.lifecycle)
+	if ipc_state.server == nil && !ipc_state.closed {
+		_ = ipc_start_locked(config, path_override)
+	}
+}
+
+// ipc_acquire_lock takes the exclusive lock beside the socket. The lock file is
+// never removed: unlinking it would let two daemons lock different files.
+@(private="file")
+ipc_acquire_lock :: proc(path: string) -> (fd: posix.FD, ok: bool) {
+	lock_path := strings.concatenate({path, ".lock"}, context.temp_allocator)
+	mode := posix.mode_t{.IRUSR, .IWUSR}
+	fd = posix.open(strings.clone_to_cstring(lock_path, context.temp_allocator), {.CREAT, .RDWR, .CLOEXEC, .NOFOLLOW}, mode)
+	if fd < 0 {
+		return -1, false
+	}
+	_ = posix.fchmod(fd, mode)
+	if flock(fd, IPC_LOCK_EX | IPC_LOCK_NB) != 0 {
+		_ = posix.close(fd)
+		return -1, false
+	}
+	return fd, true
+}
+
+@(private="file")
+ipc_log_refusal :: proc() {
+	if !ipc_state.refusal_logged {
+		ipc_state.refusal_logged = true
+		log_event(monitor.log, "ipc_unavailable", `"reason":"socket_owned_by_another_daemon"`)
+	}
+}
+
+// ipc_start_locked does the work of a start; the caller holds lifecycle.
+@(private="file")
+ipc_start_locked :: proc(initial_config: Config, path_override: string) -> bool {
 	context.allocator = runtime.heap_allocator()
 	if ipc_state.server != nil {
 		return false
@@ -642,15 +825,29 @@ ipc_start :: proc(path_override := "") -> bool {
 	if !addr_ok {
 		return false
 	}
-	_ = os.make_directory_all(filepath.dir(path)) // a failure surfaces in bind
+	{
+		context.allocator = context.temp_allocator
+		_ = os.make_directory_all(filepath.dir(path)) // a failure surfaces below
+	}
+	// Only the lock holder may unlink or bind the socket path.
+	lock_fd, locked := ipc_acquire_lock(path)
+	if !locked {
+		ipc_log_refusal()
+		return false
+	}
+	defer if !started {
+		_ = posix.close(lock_fd)
+	}
+	// A daemon from before the lock file existed can still be serving.
 	probe, probe_err, live := ipc_connect(path)
 	if live {
 		_ = posix.close(probe)
+		ipc_log_refusal()
 		return false
 	}
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
 	// Clear a stale socket, but never delete a regular file at a mistyped path.
-	if probe_err != .ENOTSOCK {
+	if probe_err == .ECONNREFUSED {
 		_ = posix.unlink(cpath)
 	}
 
@@ -696,9 +893,21 @@ ipc_start :: proc(path_override := "") -> bool {
 		return false
 	}
 	ipc_state.listen_fd = fd
+	ipc_state.lock_fd = lock_fd
 	ipc_state.wake = wake
 	ipc_state.path = path
 	ipc_state.server = server
+	ipc_state.refusal_logged = false
+
+	config := initial_config
+	config.safelist = make([]string, len(initial_config.safelist))
+	for entry, index in initial_config.safelist {
+		config.safelist[index] = strings.clone(entry)
+	}
+	sync.lock(&ipc_state.mutex)
+	ipc_state.initial_config = config
+	sync.unlock(&ipc_state.mutex)
+
 	sync.atomic_store(&ipc_state.stopping, false)
 	started = true
 	thread.start(server)
@@ -706,17 +915,26 @@ ipc_start :: proc(path_override := "") -> bool {
 }
 
 // ipc_stop ends the server thread, removes the socket, and drops the cached
-// snapshot. A request in flight finishes first, bounded by the timeouts.
+// snapshot. A request in flight is cut off, so a stalled client cannot delay it.
 ipc_stop :: proc() {
 	context.allocator = runtime.heap_allocator()
+	sync.lock(&ipc_state.lifecycle)
+	defer sync.unlock(&ipc_state.lifecycle)
+	ipc_state.closed = true
 	if ipc_state.server != nil {
 		sync.atomic_store(&ipc_state.stopping, true)
 		_ = posix.close(ipc_state.wake[1]) // the read end reports a hangup
+		sync.lock(&ipc_state.mutex)
+		if ipc_state.has_client {
+			_ = posix.shutdown(ipc_state.client_fd, .RDWR)
+		}
+		sync.unlock(&ipc_state.mutex)
 		thread.join(ipc_state.server)
 		thread.destroy(ipc_state.server)
 		_ = posix.close(ipc_state.wake[0])
 		_ = posix.close(ipc_state.listen_fd)
 		_ = posix.unlink(strings.clone_to_cstring(ipc_state.path, context.temp_allocator))
+		_ = posix.close(ipc_state.lock_fd) // last: the next daemon may now bind
 		delete(ipc_state.path)
 		ipc_state.server = nil
 		ipc_state.path = ""
@@ -726,6 +944,11 @@ ipc_stop :: proc() {
 	defer sync.unlock(&ipc_state.mutex)
 	ipc_snapshot_destroy(&ipc_state.snapshot)
 	ipc_state.has_snapshot = false
+	for entry in ipc_state.initial_config.safelist {
+		delete(entry)
+	}
+	delete(ipc_state.initial_config.safelist)
+	ipc_state.initial_config = {}
 }
 
 @(private="file")
@@ -751,26 +974,43 @@ ipc_server_thread :: proc(_: ^thread.Thread) {
 			continue
 		}
 		ipc_set_close_on_exec(client)
-		// Darwin sockets inherit O_NONBLOCK from the listener.
-		if posix.fcntl(client, .SETFL, posix.O_Flags{}) >= 0 && ipc_configure_socket(client) {
-			ipc_serve_client(client)
+		sync.lock(&ipc_state.mutex)
+		ipc_state.client_fd = client
+		ipc_state.has_client = true
+		sync.unlock(&ipc_state.mutex)
+		// Nonblocking, so only ipc_wait blocks and the deadline always holds.
+		if posix.fcntl(client, .SETFL, posix.O_Flags{.NONBLOCK}) >= 0 && ipc_configure_socket(client) {
+			ipc_serve_client(Ipc_Exchange{
+				fd       = client,
+				deadline = time.tick_add(time.tick_now(), IPC_EXCHANGE_DEADLINE),
+				server   = true,
+			})
 		}
+		// Close under the lock: ipc_stop must not shut down a reused descriptor.
+		sync.lock(&ipc_state.mutex)
+		ipc_state.has_client = false
 		_ = posix.close(client)
+		sync.unlock(&ipc_state.mutex)
 		free_all(context.temp_allocator)
 	}
 }
 
-// ipc_read_request reads up to the first newline. The deadline covers the whole
-// line, so a client trickling bytes cannot hold the only server thread.
+// ipc_read_request reads up to the first newline within the exchange deadline,
+// so a client trickling bytes cannot hold the only server thread.
 @(private="file")
-ipc_read_request :: proc(fd: posix.FD, buffer: []u8) -> (line: []u8, ok: bool) {
-	start := time.tick_now()
+ipc_read_request :: proc(exchange: Ipc_Exchange, buffer: []u8) -> (line: []u8, ok: bool) {
 	used := 0
 	for used < len(buffer) {
+		if !ipc_wait(exchange, false) {
+			return nil, false
+		}
 		remaining := len(buffer) - used
-		n := posix.recv(fd, &buffer[used], c.size_t(remaining), {})
-		if n < 0 && posix.errno() == .EINTR {
-			continue
+		n := posix.recv(exchange.fd, &buffer[used], c.size_t(remaining), {})
+		if n < 0 {
+			err := posix.errno()
+			if err == .EINTR || err == .EAGAIN {
+				continue
+			}
 		}
 		if n <= 0 {
 			return nil, false
@@ -782,23 +1022,21 @@ ipc_read_request :: proc(fd: posix.FD, buffer: []u8) -> (line: []u8, ok: bool) {
 			}
 		}
 		used = end
-		if time.tick_since(start) > IPC_TIMEOUT_SECONDS * time.Second {
-			return nil, false
-		}
 	}
 	return nil, false
 }
 
 @(private="file")
-ipc_serve_client :: proc(fd: posix.FD) {
-	buffer: [IPC_REQUEST_MAX_BYTES]u8
-	line, line_ok := ipc_read_request(fd, buffer[:])
+ipc_serve_client :: proc(exchange: Ipc_Exchange) {
+	buffer := make([]u8, IPC_REQUEST_MAX_BYTES, context.temp_allocator)
+	line, line_ok := ipc_read_request(exchange, buffer)
 	if !line_ok {
 		return
 	}
-	request: Ipc_Request
+	// Clients that predate bucket_limit expect every bucket.
+	request := Ipc_Request{bucket_limit = -1}
 	if json.unmarshal(line, &request, allocator = context.temp_allocator) != nil {
-		ipc_send_error(fd, "invalid_request")
+		ipc_send_error(exchange, "invalid_request")
 		return
 	}
 	switch request.op {
@@ -806,20 +1044,20 @@ ipc_serve_client :: proc(fd: posix.FD) {
 		sync.lock(&ipc_state.mutex)
 		captured_unix := ipc_state.snapshot.captured_unix
 		sync.unlock(&ipc_state.mutex)
-		ipc_send_reply(fd, Ipc_Pong{ok = true, pid = i32(os.get_pid()), version = VERSION, captured_unix = captured_unix})
+		ipc_send_reply(exchange, Ipc_Pong{ok = true, pid = i32(os.get_pid()), version = VERSION, captured_unix = captured_unix})
 	case "state":
-		ipc_serve_state(fd)
+		ipc_serve_state(exchange)
 	case "rollup":
-		ipc_serve_rollup(fd, request)
+		ipc_serve_rollup(exchange, request)
 	case:
-		ipc_send_error(fd, "unknown_op")
+		ipc_send_error(exchange, "unknown_op")
 	}
 }
 
 // ipc_serve_state marshals under the lock but sends outside it, so a slow
 // client never delays the sampler.
 @(private="file")
-ipc_serve_state :: proc(fd: posix.FD) {
+ipc_serve_state :: proc(exchange: Ipc_Exchange) {
 	sync.lock(&ipc_state.mutex)
 	has_snapshot := ipc_state.has_snapshot
 	data: []u8
@@ -830,26 +1068,26 @@ ipc_serve_state :: proc(fd: posix.FD) {
 	sync.unlock(&ipc_state.mutex)
 
 	if !has_snapshot {
-		ipc_send_error(fd, "no_snapshot")
+		ipc_send_error(exchange, "no_snapshot")
 		return
 	}
 	if marshal_err != nil {
-		ipc_send_error(fd, "marshal_failed")
+		ipc_send_error(exchange, "marshal_failed")
 		return
 	}
-	if ipc_send_all(fd, data) {
-		ipc_send_all(fd, []u8{'\n'})
+	if ipc_send_all(exchange, data) {
+		ipc_send_all(exchange, []u8{'\n'})
 	}
 }
 
 @(private="file")
-ipc_serve_rollup :: proc(fd: posix.FD, request: Ipc_Request) {
-	// Live names and budgets come from the snapshot: monitor.config belongs to
-	// the worker, so it is only the fallback before the first tick.
+ipc_serve_rollup :: proc(exchange: Ipc_Exchange, request: Ipc_Request) {
+	// Live names and budgets come from the snapshot. monitor.config belongs to
+	// the worker, so the copy taken at startup serves until the first tick.
 	live_groups: []Group_Sample
 	sync.lock(&ipc_state.mutex)
-	config := ipc_state.has_snapshot ? ipc_state.snapshot.config : monitor.config
-	config.safelist = nil // borrowed from the snapshot, and unused here
+	config := ipc_state.has_snapshot ? ipc_state.snapshot.config : ipc_state.initial_config
+	config.safelist = nil // borrowed from ipc_state, and unused here
 	live_groups = make([]Group_Sample, len(ipc_state.snapshot.groups), context.temp_allocator)
 	for group, index in ipc_state.snapshot.groups {
 		live_groups[index].name = strings.clone(group.name, context.temp_allocator)
@@ -868,9 +1106,14 @@ ipc_serve_rollup :: proc(fd: posix.FD, request: Ipc_Request) {
 		request.include_buckets,
 		request.name,
 		context.temp_allocator,
+		sort = request.sort,
+		limit = request.limit,
+		bucket_limit = request.bucket_limit,
+		names = request.names,
+		activity = request.activity,
 	)
 	sync.unlock(&monitor.rollup_mutex)
-	ipc_send_reply(fd, data)
+	ipc_send_reply(exchange, data)
 }
 
 // ipc_client_exchange sends one request and reads the reply until EOF. The
@@ -887,7 +1130,8 @@ ipc_client_exchange :: proc(request: Ipc_Request, path: string) -> (reply: []u8,
 		return nil, false
 	}
 	defer posix.close(fd)
-	if !ipc_send_all(fd, line) || !ipc_send_all(fd, []u8{'\n'}) {
+	exchange := Ipc_Exchange{fd = fd, deadline = time.tick_add(time.tick_now(), IPC_EXCHANGE_DEADLINE)}
+	if !ipc_send_all(exchange, line) || !ipc_send_all(exchange, []u8{'\n'}) {
 		return nil, false
 	}
 
@@ -946,12 +1190,22 @@ ipc_client_query_rollup :: proc(
 	name_filter: string = "",
 	path := "",
 	allocator := context.allocator,
+	sort := "urgency",
+	limit := 0,
+	bucket_limit := -1,
+	names: []string = nil,
+	activity := "",
 ) -> (data: Ipc_Rollup_Data, ok: bool) {
 	request := Ipc_Request {
 		op              = "rollup",
 		hours           = hours,
 		include_buckets = include_buckets,
 		name            = name_filter,
+		names           = names,
+		activity        = activity,
+		sort            = sort,
+		limit           = limit,
+		bucket_limit    = bucket_limit,
 	}
 	reply := ipc_client_exchange(request, path) or_return
 	if json.unmarshal(reply, &data, allocator = allocator) != nil {

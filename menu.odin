@@ -8,6 +8,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:sys/posix"
+import "core:thread"
 import "core:time"
 
 LAUNCH_AGENT_LABEL :: "com.halwayland.hw_activity_monitor"
@@ -123,14 +124,32 @@ panel_check_updates_callback :: proc "c" (self: Id, cmd: Sel, sender: Id) {
 // monitor_quit stops the daemon for good. launchd keeps the process alive, so a
 // plain exit would be restarted: unload the LaunchAgent first, then exit. A
 // bare development binary has no agent to unload and just exits.
+//
+// The panel is hidden first so the UI disappears at once, and the teardown runs
+// on a helper thread: unloading the agent waits on launchctl, which must never
+// freeze the main thread on screen.
 monitor_quit :: proc() {
+	panel_window_hide()
+	if worker := thread.create(monitor_quit_worker); worker != nil {
+		thread.start(worker)
+		return
+	}
+	monitor_quit_worker(nil)
+}
+
+monitor_quit_worker :: proc(_: ^thread.Thread) {
+	context = runtime.default_context()
 	ipc_stop()
 	monitor_flush_rollup()
 	log_event(monitor.log, "quit", "\"source\":\"status_menu\"")
-	command := fmt.tprintf("launchctl bootout gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
-	process, start_err := os.process_start({command = {"/bin/sh", "-c", command}})
-	if start_err == nil {
-		_, _ = os.process_wait(process, 5 * time.Second)
+	// Only a copy launchd started may unload the agent. A bare development
+	// binary must never boot out the installed daemon, which it does not own.
+	if os.get_env("XPC_SERVICE_NAME", context.temp_allocator) == LAUNCH_AGENT_LABEL {
+		command := fmt.tprintf("launchctl bootout gui/%d/%s", int(posix.getuid()), LAUNCH_AGENT_LABEL)
+		process, start_err := os.process_start({command = {"/bin/sh", "-c", command}})
+		if start_err == nil {
+			_, _ = os.process_wait(process, 5 * time.Second)
+		}
 	}
 	os.exit(0)
 }

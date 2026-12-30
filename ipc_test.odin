@@ -1,12 +1,14 @@
-// Tests for the IPC builders and the real socket round trip. Only
-// test_ipc_socket_round_trip touches the global ipc_state, because tests run in
-// parallel.
+// Tests for the IPC builders and the real socket server. The socket tests share
+// the global ipc_state, so they rely on test.sh running one test thread.
 
 package activity_monitor
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
+import "core:time"
 
 IPC_TEST_MB :: f64(1 << 20)
 IPC_TEST_NOW_UNIX :: i64(1_700_000_040) // aligned to a minute
@@ -194,8 +196,35 @@ test_ipc_build_rollup_data_window_and_buckets :: proc(t: ^testing.T) {
 	testing.expect_value(t, filtered.exited_groups, 2)
 	if testing.expect_value(t, len(filtered.groups), 1) {
 		testing.expect_value(t, filtered.groups[0].name, "Old")
-		testing.expect_value(t, filtered.groups[0].rank, 1)
+		testing.expect_value(t, filtered.groups[0].rank, 3) // its rank among all groups
 		testing.expect_value(t, len(filtered.groups[0].buckets), 0)
+	}
+
+	// Exact names and the substring filter are a union.
+	named := ipc_build_rollup_data(&r, live, base + 5, config, 0, false, "old", names = []string{"Gone"})
+	defer ipc_rollup_data_destroy(&named)
+	if testing.expect_value(t, len(named.groups), 2) {
+		testing.expect_value(t, named.groups[0].name, "Gone")
+		testing.expect_value(t, named.groups[0].rank, 2)
+		testing.expect_value(t, named.groups[1].name, "Old")
+		testing.expect_value(t, named.groups[1].rank, 3)
+	}
+
+	// Only the first bucket_limit groups after sorting and limiting carry buckets.
+	limited := ipc_build_rollup_data(&r, live, base + 5, config, 0, true, "", sort = "cpu_peak", limit = 2, bucket_limit = 1)
+	defer ipc_rollup_data_destroy(&limited)
+	testing.expect_value(t, limited.total_groups, 3)
+	if testing.expect_value(t, len(limited.groups), 2) {
+		testing.expect_value(t, limited.groups[0].name, "Live")
+		testing.expect_value(t, len(limited.groups[0].buckets), 2)
+		testing.expect_value(t, limited.groups[1].name, "Gone")
+		testing.expect_value(t, len(limited.groups[1].buckets), 0)
+	}
+
+	exited := ipc_build_rollup_data(&r, live, base + 5, config, 0, false, "", limit = 1, activity = "exited")
+	defer ipc_rollup_data_destroy(&exited)
+	if testing.expect_value(t, len(exited.groups), 1) {
+		testing.expect_value(t, exited.groups[0].name, "Gone")
 	}
 
 	tiny := ipc_build_rollup_data(&r, live, base + 5, config, 0.001, false, "")
@@ -280,6 +309,7 @@ ipc_test_expect_snapshot :: proc(t: ^testing.T, got, want: Ipc_Snapshot) {
 test_ipc_socket_round_trip :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	path := fmt.tprintf("/tmp/hw_am_test_%d.sock", os.get_pid())
+	defer _ = os.remove(fmt.tprintf("%s.lock", path))
 	if !testing.expect(t, ipc_start(path), "the server must start") {
 		return
 	}
@@ -317,4 +347,57 @@ test_ipc_socket_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(path), "stopping removes the socket")
 	_, _, _, stopped_ok := ipc_client_ping(path)
 	testing.expect(t, !stopped_ok, "a stopped server does not answer")
+}
+
+@(test)
+test_ipc_stop_cuts_off_stalled_client :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	path := fmt.tprintf("/tmp/hw_am_stall_%d.sock", os.get_pid())
+	defer _ = os.remove(fmt.tprintf("%s.lock", path))
+	if !testing.expect(t, ipc_start(path), "the server must start") {
+		return
+	}
+	defer ipc_stop()
+	client, _, connected := ipc_connect(path)
+	if !testing.expect(t, connected, "the client must connect") {
+		return
+	}
+	defer _ = posix.close(client)
+	time.sleep(100 * time.Millisecond) // let the server block on the silent client
+
+	start := time.tick_now()
+	ipc_stop()
+	testing.expect(t, time.tick_since(start) < 500 * time.Millisecond, "a stalled client must not delay ipc_stop")
+}
+
+@(test)
+test_ipc_start_respects_lock_and_retries :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	path := fmt.tprintf("/tmp/hw_am_lock_%d.sock", os.get_pid())
+	lock_path := fmt.tprintf("%s.lock", path)
+	defer _ = os.remove(lock_path)
+	lock_fd := posix.open(
+		strings.clone_to_cstring(lock_path, context.temp_allocator),
+		{.CREAT, .RDWR, .CLOEXEC},
+		posix.mode_t{.IRUSR, .IWUSR},
+	)
+	if !testing.expect(t, lock_fd >= 0, "the lock file must open") {
+		return
+	}
+	testing.expect(t, flock(lock_fd, IPC_LOCK_EX | IPC_LOCK_NB) == 0, "the test must hold the lock")
+
+	config := config_defaults()
+	testing.expect(t, !ipc_start_with_config(config, path), "a held lock refuses the start")
+	testing.expect(t, !os.exists(path), "a refused start must not bind the path")
+
+	_ = posix.close(lock_fd) // the other daemon exits
+	ipc_ensure_started(config, path)
+	defer ipc_stop()
+	_, version, _, ok := ipc_client_ping(path)
+	defer delete(version)
+	testing.expect(t, ok, "the retry must serve the socket")
+
+	ipc_stop()
+	ipc_ensure_started(config, path)
+	testing.expect(t, !os.exists(path), "a stopped server is not revived")
 }

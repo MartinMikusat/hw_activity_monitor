@@ -1,15 +1,14 @@
 // Launch at login through SMAppService: macOS lists the app under System
 // Settings > General > Login Items, where it can also be switched off. Only a
-// copy running from hw_activity_monitor.app registers; a copy already started by
-// a LaunchAgent would otherwise be launched twice.
+// copy running from hw_activity_monitor.app touches the service; a copy already
+// started by a LaunchAgent would otherwise be launched twice.
 
 package activity_monitor
 
-import "core:fmt"
 import "core:os"
 
 login_item_register :: proc(enabled: bool) {
-	if !enabled || darwin_objc_init() == false {
+	if darwin_objc_init() == false {
 		return
 	}
 	executable, executable_err := os.get_executable_path(context.temp_allocator)
@@ -27,8 +26,18 @@ login_item_register :: proc(enabled: bool) {
 	if service == nil {
 		return
 	}
+	selector: cstring = "registerAndReturnError:"
+	if !enabled {
+		// `launch_at_login = false` must also remove an entry registered by an
+		// earlier run, otherwise the switch could never turn login back off.
+		selector = "unregisterAndReturnError:"
+	}
 	send := transmute(proc "c" (Id, Sel, rawptr) -> bool)objc_send_address
-	if !send(service, sel_registerName("registerAndReturnError:"), nil) {
-		log_event(monitor.log, "login_item_failed", "\"reason\":\"register\"")
+	if !send(service, sel_registerName(selector), nil) {
+		if enabled {
+			log_event(monitor.log, "login_item_failed", "\"reason\":\"register\"")
+		} else {
+			log_event(monitor.log, "login_item_failed", "\"reason\":\"unregister\"")
+		}
 	}
 }

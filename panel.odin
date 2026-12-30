@@ -639,6 +639,26 @@ panel_maximized_height :: proc() -> f32 {
 	return f32(f64(frame.size.height) - PANEL_MAXIMIZED_MARGIN * 2)
 }
 
+panel_popover_height_for_data_rows :: proc(data_rows: int, m: Panel_Metrics) -> f32 {
+	rows := data_rows == 0 ? 1 : data_rows
+	chrome := m.header_height + m.labels_height + m.pad_y * 2 + 12
+	return clamp(
+		chrome + f32(rows) * m.row_stride,
+		m.min_height,
+		m.max_height,
+	)
+}
+
+panel_popover_height_for_rows :: proc(rows: []Ui_Row, m: Panel_Metrics) -> f32 {
+	data_rows := 0
+	for row in rows {
+		if row.kind != .Header {
+			data_rows += 1
+		}
+	}
+	return panel_popover_height_for_data_rows(data_rows, m)
+}
+
 panel_popover_height :: proc(m: Panel_Metrics) -> f32 {
 	data_rows := 0
 	if panel_range == .Hours_8 {
@@ -651,15 +671,7 @@ panel_popover_height :: proc(m: Panel_Metrics) -> f32 {
 			}
 		}
 	}
-	if data_rows == 0 {
-		data_rows = 1
-	}
-	chrome := m.header_height + m.labels_height + m.pad_y * 2 + 12
-	return clamp(
-		chrome + f32(data_rows) * m.row_stride,
-		m.min_height,
-		m.max_height,
-	)
+	return panel_popover_height_for_data_rows(data_rows, m)
 }
 
 panel_settings_resized :: proc() {
@@ -861,10 +873,14 @@ panel_activate_control :: proc(id: hw_interface.Id) {
 
 // --------------------------------------------------------------- drawing
 
-panel_draw :: proc() {
+panel_draw :: proc(force := false) {
+	if !panel_window.visible && !force {
+		return
+	}
 	if panel.layer == nil || panel.queue == nil {
 		return
 	}
+	_ = NS.scoped_autoreleasepool()
 	defer free_all(context.temp_allocator)
 	panel.drawing = true
 	defer panel.drawing = false
@@ -1174,21 +1190,21 @@ panel_draw_monitor_view :: proc(
 	hw_interface.swiss_rule_hairline(scene, labels_strip.x, labels_strip.y + labels_strip.h - 1, labels_strip.w, panel_rule_color(t))
 	if show_rollup && mode == .Maximized {
 		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS, m)
-		row_labels_rect := hw_interface.Rect{sample_block.rows_col.x + 6, labels_strip.y, max(1, sample_block.rows_col.w - 12), labels_strip.h}
+		row_labels_rect := panel_row_content_rect({sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h})
 		panel_draw_rollup_labels(scene, row_labels_rect, m)
 		trend_lbl := hw_interface.swiss_upper_string(scene, "8h CPU / Memory timeline")
 		hw_interface.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, trend_lbl, m.font_label, t.muted, .Bold, .Center, tracking = 0.09)
 	} else if show_rollup {
-		inner_labels := hw_interface.Rect{labels_strip.x + 6, labels_strip.y, max(1, labels_strip.w - 12), labels_strip.h}
+		inner_labels := panel_row_content_rect(labels_strip)
 		panel_draw_rollup_labels(scene, inner_labels, m)
 	} else if mode == .Maximized {
 		sample_block := panel_compute_block_layout(labels_strip.x, labels_strip.y, labels_strip.w, PANEL_CHART_MIN_ROWS, m)
-		row_labels_rect := hw_interface.Rect{sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h}
+		row_labels_rect := panel_row_content_rect({sample_block.rows_col.x, labels_strip.y, sample_block.rows_col.w, labels_strip.h})
 		panel_draw_stat_labels(scene, row_labels_rect, stats, show_spark = false, m = m)
 		trend_lbl := hw_interface.swiss_upper_string(scene, "CPU / Memory trend")
 		hw_interface.label(scene, {sample_block.chart_col.x, labels_strip.y, sample_block.chart_col.w, labels_strip.h}, trend_lbl, m.font_label, t.muted, .Bold, .Center, tracking = 0.09)
 	} else {
-		inner_labels := hw_interface.Rect{labels_strip.x + 6, labels_strip.y, max(1, labels_strip.w - 12), labels_strip.h}
+		inner_labels := panel_row_content_rect(labels_strip)
 		panel_draw_stat_labels(scene, inner_labels, stats, show_spark = true, m = m)
 	}
 	hw_interface.dev_end(scene, cols_span)
@@ -1573,6 +1589,10 @@ panel_draw_popover_rows :: proc(
 	}
 }
 
+panel_row_content_rect :: proc(bounds: hw_interface.Rect) -> hw_interface.Rect {
+	return {bounds.x + 6, bounds.y, max(1, bounds.w - 12), bounds.h}
+}
+
 panel_draw_data_row :: proc(
 	scene: ^hw_interface.Scene,
 	row_rect: hw_interface.Rect,
@@ -1592,7 +1612,7 @@ panel_draw_data_row :: proc(
 	} else {
 		hw_interface.swiss_rule_hairline(scene, row_rect.x, row_rect.y + row_rect.h - 1, row_rect.w, panel_rule_color(t, subtle = true))
 	}
-	inner := hw_interface.Rect{row_rect.x + 6, row_rect.y, max(1, row_rect.w - 12), row_rect.h}
+	inner := panel_row_content_rect(row_rect)
 	cols := panel_compute_columns(inner, stats, show_spark, m)
 
 	rank_color := panel_rank_text_color(row, t)
@@ -1955,9 +1975,10 @@ panel_draw_settings_view :: proc(scene: ^hw_interface.Scene, card: hw_interface.
 	y += m.settings_check_h + check_sp
 	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Disk_Write), {x, y, w, m.settings_check_h}, "Disk writes", settings.draft.show_disk_write)
 	y += m.settings_check_h + check_sp
-	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Window_Cpu), {x, y, w, m.settings_check_h}, "10-minute CPU average", settings.draft.show_window_cpu)
+	window_text := panel_window_text(settings.draft.window_seconds)
+	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Window_Cpu), {x, y, w, m.settings_check_h}, fmt.tprintf("%s CPU average", window_text), settings.draft.show_window_cpu)
 	y += m.settings_check_h + check_sp
-	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Window_Memory), {x, y, w, m.settings_check_h}, "10-minute memory change", settings.draft.show_window_memory)
+	hw_interface.checkbox(scene, hw_interface.Id(Panel_Control_Id.Settings_Check_Window_Memory), {x, y, w, m.settings_check_h}, fmt.tprintf("%s memory change", window_text), settings.draft.show_window_memory)
 
 	// Footer: hairline divider + status message + Cancel / Save buttons
 	save_w := math.round(70 * m.unit)

@@ -35,7 +35,6 @@ SETTINGS_KEY_A :: u16(0)
 Settings :: struct {
 	open:             bool,
 	draft:            Config, // edited copy; written on save
-	original:         Config, // restored on cancel
 	texts:            [Settings_Field]string, // owned field text
 	editing:          text_input.State,
 	theme_motion:     hw_interface.Segment_Motion,
@@ -66,7 +65,6 @@ settings_open :: proc() {
 		return
 	}
 	settings.draft = ui_state.snapshot.config
-	settings.original = ui_state.snapshot.config
 	for field in SETTINGS_FIELDS {
 		delete(settings.texts[field])
 	}
@@ -112,9 +110,10 @@ settings_save :: proc() {
 		return
 	}
 	if ui_state.snapshot != nil {
-		ui_state.snapshot.config.font_size = config.font_size
-		ui_state.snapshot.config.theme = config.theme
-		ui_state.snapshot.config.row_order = config.row_order
+		saved_safelist := ui_state.snapshot.config.safelist
+		next := config
+		next.safelist = saved_safelist
+		ui_state.snapshot.config = next
 		if config.row_order == .Live {
 			ui_sort_now()
 		}
@@ -194,6 +193,10 @@ settings_edit_delete :: proc(backward: bool) {
 	}
 }
 
+settings_text_input_blocked :: proc(modifiers: AK.EventModifierFlags) -> bool {
+	return .Command in modifiers || .Control in modifiers
+}
+
 // settings_key handles one key event while the modal is open. It returns true
 // when the modal consumed the key.
 settings_key :: proc(event: ^AK.Event) -> bool {
@@ -261,6 +264,9 @@ settings_key :: proc(event: ^AK.Event) -> bool {
 	}
 
 	if settings_active_text() != nil {
+		if settings_text_input_blocked(modifiers) {
+			return true
+		}
 		characters := nsstring_to_string(event->characters())
 		if characters != "" && characters[0] >= 0x20 {
 			settings_edit_insert(characters)

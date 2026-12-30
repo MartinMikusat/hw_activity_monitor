@@ -25,10 +25,12 @@ Monitor_State :: struct {
 	history:       History,
 	rollup:        Rollup,
 	rollup_path:   string,
-	rollup_mutex:  sync.Mutex,
 	last_tick_at:  time.Tick,
 	has_last_tick: bool,
 	display:       Ui_Display_State,
+	_pad_rollup:   [128]u8,
+	rollup_mutex:  sync.Mutex,
+	_pad_config:   [128]u8,
 	mutex:         sync.Mutex,
 	pending:       Config,
 	has_pending:   bool,
@@ -62,14 +64,17 @@ monitor_request_config :: proc(config: Config) {
 // state and records the change. Worker thread only.
 monitor_apply_pending_config :: proc() {
 	sync.lock(&monitor.mutex)
-	defer sync.unlock(&monitor.mutex)
 	if !monitor.has_pending {
+		sync.unlock(&monitor.mutex)
 		return
 	}
-	monitor.config = monitor.pending
-	monitor.policy = policy_from_config(monitor.pending)
-	monitor.history.window = time.Duration(monitor.pending.window_seconds * f64(time.Second))
+	staged := monitor.pending
 	monitor.has_pending = false
+	sync.unlock(&monitor.mutex)
+
+	monitor.config = staged
+	monitor.policy = policy_from_config(staged)
+	monitor.history.window = time.Duration(staged.window_seconds * f64(time.Second))
 	log_event(monitor.log, "settings_saved", fmt.tprintf(
 		"\"window_seconds\":%.0f,\"interval_seconds\":%.0f,\"show_cpu\":%v,\"show_gpu\":%v,\"show_memory\":%v,\"show_disk_write\":%v,\"show_window_cpu\":%v,\"show_window_memory\":%v,\"font_size\":%.0f",
 		monitor.config.window_seconds,
@@ -228,7 +233,9 @@ run_app :: proc(config: Config) {
 	backend := notify_init(monitor.log)
 	update_auto_enabled = config.auto_update
 	login_item_register(config.launch_at_login)
-	_ = ipc_start()
+	if !ipc_start_with_config(config) {
+		log_event(monitor.log, "ipc_unavailable", "\"reason\":\"bind_failed_or_owned\"")
+	}
 
 	log_event(monitor.log, "started", fmt.tprintf(
 		"\"pid\":%d,\"interval_seconds\":%.0f,\"cpu_percent\":%.0f,\"memory_mb\":%.0f,\"disk_write_mb_per_s\":%.0f,\"sustained_seconds\":%.0f,\"cooldown_seconds\":%.0f,\"notifications\":%s",
@@ -255,6 +262,11 @@ run_app :: proc(config: Config) {
 	}
 	if worker := thread.create(monitor_worker); worker != nil {
 		thread.start(worker)
+	} else {
+		log_event(monitor.log, "worker_failed", "\"reason\":\"thread_create_failed\"")
+		ipc_stop()
+		monitor_flush_rollup()
+		os.exit(1)
 	}
 	if update_auto_enabled {
 		if worker := thread.create(update_worker); worker != nil {
@@ -288,8 +300,10 @@ run_headless :: proc() {
 monitor_flush_rollup :: proc() {
 	sync.lock(&monitor.rollup_mutex)
 	defer sync.unlock(&monitor.rollup_mutex)
-	if monitor.rollup_path != "" {
-		_ = rollup_save(&monitor.rollup, monitor.rollup_path)
+	if monitor.rollup_path != "" && monitor.rollup.dirty {
+		now_unix := time.time_to_unix(time.now())
+		current_minute := (now_unix / ROLLUP_BUCKET_SECONDS) * ROLLUP_BUCKET_SECONDS
+		_ = rollup_save(&monitor.rollup, monitor.rollup_path, current_minute)
 	}
 }
 
@@ -298,7 +312,12 @@ monitor_flush_rollup :: proc() {
 // before the next pass. Called by the worker thread, or by the headless loop.
 monitor_tick :: proc() -> f64 {
 	monitor_apply_pending_config()
-	samples := sampler_scan(&monitor.sampler)
+	ipc_ensure_started(monitor.config)
+	samples, scan_ok := sampler_scan_checked(&monitor.sampler)
+	if !scan_ok {
+		free_all(context.temp_allocator)
+		return monitor.config.interval_seconds
+	}
 	groups := group_samples(samples)
 	now := time.tick_now()
 	dt_seconds := monitor.config.interval_seconds
@@ -318,10 +337,8 @@ monitor_tick :: proc() -> f64 {
 	sync.lock(&monitor.rollup_mutex)
 	rollup_append(&monitor.rollup, groups, now_unix, dt_seconds)
 	current_minute := (now_unix / ROLLUP_BUCKET_SECONDS) * ROLLUP_BUCKET_SECONDS
-	if monitor.rollup_path != "" && current_minute != monitor.rollup.last_saved_minute {
-		if rollup_save(&monitor.rollup, monitor.rollup_path) {
-			monitor.rollup.last_saved_minute = current_minute
-		}
+	if monitor.rollup_path != "" && monitor.rollup.dirty && current_minute != monitor.rollup.last_saved_minute {
+		_ = rollup_save(&monitor.rollup, monitor.rollup_path, current_minute)
 	}
 	if ui_state.app != nil {
 		rollup_rows, rollup_header, rollup_text = rollup_build_rows(&monitor.rollup, groups, now_unix, monitor.config, context.allocator)

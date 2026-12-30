@@ -12,6 +12,7 @@ package activity_monitor
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -46,6 +47,7 @@ Rollup_Entry :: struct {
 Rollup :: struct {
 	entries:           map[string]^Rollup_Entry, // keys cloned and owned
 	last_saved_minute: i64,
+	dirty:             bool,
 }
 
 Ui_Rollup_Row :: struct {
@@ -89,6 +91,7 @@ rollup_destroy :: proc(r: ^Rollup) {
 	delete(r.entries)
 	r.entries = nil
 	r.last_saved_minute = 0
+	r.dirty = false
 }
 
 @(private="file")
@@ -115,18 +118,45 @@ rollup_path :: proc(allocator := context.allocator) -> string {
 	return path
 }
 
-// rollup_prune drops buckets older than cutoff from every entry and removes
-// entries that have no buckets left.
+// rollup_prune drops buckets older than cutoff and far-future buckets more than
+// an hour ahead of now_minute (so a large forward clock jump cannot strand
+// future buckets and stall recording, while small skew or out-of-order replays
+// within an hour stay intact), trims pure one-sample low-impact transients
+// older than fifteen minutes, and removes entries that have no buckets left.
+// The kept buckets form one contiguous range of the sorted slice, so compaction
+// is a single copy plus resize per entry.
+ROLLUP_FUTURE_PRUNE_SLACK :: i64(3600)
+
 @(private="file")
-rollup_prune :: proc(r: ^Rollup, cutoff: i64) {
+rollup_prune :: proc(r: ^Rollup, cutoff: i64, now_minute: i64) {
 	if r == nil || r.entries == nil {
 		return
 	}
+	latest := now_minute + ROLLUP_FUTURE_PRUNE_SLACK
 	stale := make([dynamic]string, 0, len(r.entries), context.temp_allocator)
 	defer delete(stale)
 	for name, entry in r.entries {
-		for len(entry.buckets) > 0 && entry.buckets[0].minute < cutoff {
-			ordered_remove(&entry.buckets, 0)
+		first_keep := 0
+		for first_keep < len(entry.buckets) && entry.buckets[first_keep].minute < cutoff {
+			first_keep += 1
+		}
+		keep_count := 0
+		for first_keep + keep_count < len(entry.buckets) && (now_minute <= 0 || entry.buckets[first_keep + keep_count].minute <= latest) {
+			keep_count += 1
+		}
+		if first_keep > 0 || keep_count < len(entry.buckets) - first_keep {
+			r.dirty = true
+		}
+		if first_keep > 0 && keep_count > 0 {
+			copy(entry.buckets[:], entry.buckets[first_keep:first_keep + keep_count])
+		}
+		resize(&entry.buckets, keep_count)
+		if keep_count == 1 && now_minute > 0 {
+			bucket := entry.buckets[0]
+			if now_minute - bucket.minute > 15 * 60 && bucket.samples <= 1 && bucket.cpu_seconds < 0.5 && bucket.mem_peak < 64 * (1 << 20) && bucket.disk_write_bytes < 1 << 20 {
+				resize(&entry.buckets, 0)
+				r.dirty = true
+			}
 		}
 		if len(entry.buckets) == 0 {
 			append(&stale, name)
@@ -185,9 +215,10 @@ rollup_append :: proc(r: ^Rollup, groups: []Group_Sample, now_unix: i64, dt_seco
 			bucket.disk_write_bytes += u64(group.disk_write_bps * dt)
 			bucket.disk_write_peak = max(bucket.disk_write_peak, group.disk_write_bps)
 		}
+		r.dirty = true
 	}
 	cutoff := minute - i64(ROLLUP_MAX_BUCKETS - 1) * ROLLUP_BUCKET_SECONDS
-	rollup_prune(r, cutoff)
+	rollup_prune(r, cutoff, minute)
 }
 
 @(private="file")
@@ -262,7 +293,7 @@ rollup_read_f64le :: proc(data: []u8, offset: int) -> (f64, bool) {
 // version, group count, then per group a name length, the name, a bucket
 // count, and fixed-size bucket records. The file is written to path.tmp and
 // renamed over path, so a crash mid-write never leaves a torn file behind.
-rollup_save :: proc(r: ^Rollup, path: string) -> bool {
+rollup_save :: proc(r: ^Rollup, path: string, for_minute: i64 = -1) -> bool {
 	if r == nil || path == "" {
 		return false
 	}
@@ -288,7 +319,14 @@ rollup_save :: proc(r: ^Rollup, path: string) -> bool {
 	slice.sort_by(names[:], proc(a, b: string) -> bool {
 		return a < b
 	})
-	buf := make([dynamic]u8, 0, 4096, context.allocator)
+	// Pre-size the buffer to the exact file size so the appends below never
+	// grow (and re-copy) it.
+	exact_size := 16
+	for name in names {
+		entry := r.entries[name]
+		exact_size += 2 + len(entry.name) + 2 + len(entry.buckets) * 68
+	}
+	buf := make([dynamic]u8, 0, exact_size, context.temp_allocator)
 	defer delete(buf)
 	magic := [8]u8{'H', 'W', 'A', 'M', '8', 'H', 0, 1}
 	for b in magic {
@@ -331,9 +369,12 @@ rollup_save :: proc(r: ^Rollup, path: string) -> bool {
 		_ = os.remove(tmp_path)
 		return false
 	}
-	if has_max {
+	if for_minute > 0 {
+		r.last_saved_minute = for_minute
+	} else if has_max {
 		r.last_saved_minute = max_minute
 	}
+	r.dirty = false
 	return true
 }
 
@@ -468,6 +509,10 @@ rollup_load :: proc(r: ^Rollup, path: string, now_unix: i64) -> bool {
 				disk_write_bytes_v = dw_bytes
 				disk_write_peak_v = dw_peak
 			}
+			if minute_v <= 0 || math.is_nan(cpu_sum_v) || math.is_inf(cpu_sum_v, 0) || cpu_sum_v < 0 || math.is_nan(cpu_peak_v) || math.is_inf(cpu_peak_v, 0) || cpu_peak_v < 0 || math.is_nan(cpu_seconds_v) || math.is_inf(cpu_seconds_v, 0) || cpu_seconds_v < 0 || math.is_nan(mem_sum_v) || math.is_inf(mem_sum_v, 0) || mem_sum_v < 0 || math.is_nan(disk_write_peak_v) || math.is_inf(disk_write_peak_v, 0) || disk_write_peak_v < 0 {
+				success = false
+				break
+			}
 			append(&entry.buckets, Rollup_Bucket{
 				minute           = minute_v,
 				samples          = samples_v,
@@ -492,26 +537,38 @@ rollup_load :: proc(r: ^Rollup, path: string, now_unix: i64) -> bool {
 		slice.sort_by(entry.buckets[:], proc(a, b: Rollup_Bucket) -> bool {
 			return a.minute < b.minute
 		})
+		// Coalesce duplicate minutes (merged or hand-edited files) so they
+		// cannot double-count.
+		if len(entry.buckets) > 1 {
+			write := 1
+			for i := 1; i < len(entry.buckets); i += 1 {
+				if entry.buckets[i].minute == entry.buckets[write - 1].minute {
+					merged := &entry.buckets[write - 1]
+					merged.samples += entry.buckets[i].samples
+					merged.cpu_sum += entry.buckets[i].cpu_sum
+					merged.cpu_peak = max(merged.cpu_peak, entry.buckets[i].cpu_peak)
+					merged.cpu_seconds += entry.buckets[i].cpu_seconds
+					merged.mem_sum += entry.buckets[i].mem_sum
+					merged.mem_peak = max(merged.mem_peak, entry.buckets[i].mem_peak)
+					merged.disk_write_bytes += entry.buckets[i].disk_write_bytes
+					merged.disk_write_peak = max(merged.disk_write_peak, entry.buckets[i].disk_write_peak)
+				} else {
+					entry.buckets[write] = entry.buckets[i]
+					write += 1
+				}
+			}
+			resize(&entry.buckets, write)
+		}
 	}
 	if now_unix > 0 {
 		now_minute := (now_unix / ROLLUP_BUCKET_SECONDS) * ROLLUP_BUCKET_SECONDS
 		cutoff := now_minute - i64(ROLLUP_MAX_BUCKETS - 1) * ROLLUP_BUCKET_SECONDS
-		latest := now_minute + ROLLUP_BUCKET_SECONDS
-		for _, entry in parsed.entries {
-			filtered := make([dynamic]Rollup_Bucket, 0, len(entry.buckets), context.allocator)
-			for bucket in entry.buckets {
-				if bucket.minute >= cutoff && bucket.minute <= latest {
-					append(&filtered, bucket)
-				}
-			}
-			delete(entry.buckets)
-			entry.buckets = filtered
-		}
-		rollup_prune(&parsed, cutoff)
+		rollup_prune(&parsed, cutoff, now_minute)
 	}
 	rollup_destroy(r)
 	r.entries = parsed.entries
 	parsed.entries = nil
+	r.dirty = false
 	max_minute: i64
 	has_max := false
 	for _, entry in r.entries {
@@ -532,7 +589,7 @@ rollup_load :: proc(r: ^Rollup, path: string, now_unix: i64) -> bool {
 // seconds below a minute, minutes below an hour (dropping the seconds at
 // ten minutes and up), and hours with minutes above that.
 format_duration_short :: proc(seconds: f64, allocator := context.temp_allocator) -> string {
-	if seconds <= 0 {
+	if math.is_nan(seconds) || math.is_inf(seconds, 0) || seconds <= 0 {
 		return fmt.aprintf("%.0fs", 0.0, allocator = allocator)
 	}
 	if seconds < 60 {

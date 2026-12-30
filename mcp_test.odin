@@ -409,3 +409,143 @@ test_mcp_frame_read_ndjson_and_content_length :: proc(t: ^testing.T) {
 	_, _, ok3 := mcp_frame_read(&br)
 	testing.expect(t, !ok3, "EOF should return ok=false")
 }
+
+@(test)
+test_mcp_frame_read_survives_garbage_and_oversized_lines :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	context.allocator = context.temp_allocator
+	ping := `{"jsonrpc":"2.0","id":7,"method":"ping"}`
+	input := strings.concatenate({
+		"garbage\n", ping, "\n",
+		strings.repeat("x", MCP_MAX_REQUEST + 1), "\n", ping, "\n",
+	})
+	sr: strings.Reader
+	br: bufio.Reader
+	bufio.reader_init(&br, strings.to_reader(&sr, input))
+	defer bufio.reader_destroy(&br)
+
+	ctx: Mcp_Context
+	expected := [4]string{"-32700", `"id":7`, "-32700", `"id":7`}
+	for want in expected {
+		request, framed, ok := mcp_frame_read(&br)
+		if !testing.expect(t, ok, "the session must continue") {
+			return
+		}
+		testing.expect(t, !framed, "a plain line is not framed")
+		reply, send := mcp_handle_request_json(request, &ctx)
+		testing.expect(t, send, "every line gets a reply")
+		testing.expect(t, strings.contains(reply, want), reply)
+	}
+	_, _, more := mcp_frame_read(&br)
+	testing.expect(t, !more, "the input must be consumed")
+}
+
+@(test)
+test_mcp_disk_fallback_marks_live_groups_and_keeps_exited_matches :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	pid := i32(os.get_pid())
+	self_name := ""
+	for group in mcp_live_groups() {
+		if slice.contains(group.pids[:], pid) {
+			self_name = group.name
+		}
+	}
+	if !testing.expect(t, self_name != "", "the scan must find this process") {
+		return
+	}
+
+	base := fmt.tprintf("/tmp/hw_am_mcp_disk_%d", pid)
+	rollup_file := fmt.tprintf("%s.bin", base)
+	defer _ = os.remove(rollup_file)
+	log_file := fmt.tprintf("%s.jsonl", base)
+	defer _ = os.remove(log_file)
+	r: Rollup
+	defer rollup_destroy(&r)
+	rollup_append(&r, []Group_Sample{
+		{name = self_name, cpu_percent = 50},
+		{name = "python3", cpu_percent = 40},
+		{name = "python3.11", cpu_percent = 30},
+		{name = "hw_am_gone", cpu_percent = 20},
+	}, mcp_now(), 10)
+	testing.expect(t, rollup_save(&r, rollup_file), "the rollup must save")
+	alert := strings.concatenate({
+		`{"time":"`, mcp_iso(mcp_now()), `","event":"alert","kind":"cpu","name":"python3.11"}`, "\n",
+	}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(log_file, transmute([]byte)alert) == nil, "the log must save")
+
+	ctx := Mcp_Context{
+		config_path_override = fmt.tprintf("%s.missing.json", base),
+		log_path_override    = log_file,
+		rollup_path_override = rollup_file,
+		socket_path_override = fmt.tprintf("%s.missing.sock", base),
+	}
+	vh, errh := mcp_test_call_tool(t, &ctx, "activity_history", `{"active_only":true}`)
+	defer json.destroy_value(vh)
+	testing.expect(t, !errh, "offline history should succeed")
+	history := vh.(json.Object)
+	testing.expect_value(t, history["source"].(string), "disk_rollup")
+	found := false
+	for row in history["groups"].(json.Array) {
+		name := row.(json.Object)["name"].(string)
+		found |= name == self_name
+		testing.expect(t, name != "hw_am_gone", "an exited group is not active")
+	}
+	testing.expect(t, found, "this process must be active offline")
+
+	// A live python3 must not hide the exited python3.11.
+	snap := mcp_test_snapshot()
+	ctx.mock_snapshot = &snap
+	vp, errp := mcp_test_call_tool(t, &ctx, "activity_process", `{"name":"python"}`)
+	defer json.destroy_value(vp)
+	testing.expect(t, !errp, "activity_process should succeed")
+	process := vp.(json.Object)
+	rows := process["history"].(json.Object)["groups"].(json.Array)
+	live_seen, exited_seen := false, false
+	for value in rows {
+		row := value.(json.Object)
+		switch row["name"].(string) {
+		case "python3":
+			live_seen = true
+			testing.expect(t, row["active"].(bool), "python3 is live")
+			testing.expect_value(t, row["active_count"].(i64), i64(2))
+		case "python3.11":
+			exited_seen = true
+			testing.expect(t, !row["active"].(bool), "python3.11 has exited")
+		}
+	}
+	testing.expect(t, live_seen && exited_seen, "both live and exited matches are returned")
+	testing.expect_value(t, len(process["alerts"].(json.Object)["events"].(json.Array)), 1)
+
+	// An unknown PID resolves to nothing and queries nothing.
+	vu, erru := mcp_test_call_tool(t, &ctx, "activity_process", `{"pid":999999}`)
+	defer json.destroy_value(vu)
+	testing.expect(t, !erru, "an unknown PID is not an error")
+	unknown := vu.(json.Object)
+	testing.expect_value(t, unknown["history"].(json.Object)["source"].(string), "not_queried")
+	testing.expect_value(t, len(unknown["history"].(json.Object)["groups"].(json.Array)), 0)
+	testing.expect_value(t, len(unknown["alerts"].(json.Object)["events"].(json.Array)), 0)
+}
+
+@(test)
+test_mcp_alerts_stop_after_stale_events :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	log_file := fmt.tprintf("/tmp/hw_am_mcp_stale_%d.jsonl", os.get_pid())
+	defer _ = os.remove(log_file)
+	recent := mcp_iso(mcp_now() - 60)
+	times := [6]string{recent, "2020-01-01T00:00:00Z", "2020-01-01T00:00:01Z", "2020-01-01T00:00:02Z", recent, recent}
+	b := strings.builder_make(context.temp_allocator)
+	for moment in times {
+		strings.write_string(&b, `{"time":"`)
+		strings.write_string(&b, moment)
+		strings.write_string(&b, `","event":"alert","kind":"cpu","name":"job"}`)
+		strings.write_string(&b, "\n")
+	}
+	testing.expect(t, os.write_entire_file(log_file, transmute([]byte)strings.to_string(b)) == nil, "the log must save")
+
+	// The out-of-order first line is only reachable by scanning past the stop.
+	ctx := Mcp_Context{log_path_override = log_file}
+	v, is_err := mcp_test_call_tool(t, &ctx, "activity_alerts", `{"since_hours":1}`)
+	defer json.destroy_value(v)
+	testing.expect(t, !is_err, "activity_alerts should succeed")
+	testing.expect_value(t, v.(json.Object)["total_matching"].(i64), i64(2))
+}

@@ -25,8 +25,9 @@ PROCARGS_BUFFER :: 256 * 1024 // arguments and environment; only the arguments a
 INTERPRETER_PREFIXES :: [?]string{"python", "node", "bun", "deno", "ruby", "perl", "php", "tsx", "ts-node"}
 
 Detail_Entry :: struct {
-	name:   string,
-	detail: string,
+	name:          string,
+	detail:        string,
+	start_abstime: u64,
 }
 
 process_arguments :: proc(pid: posix.pid_t, buffer: []byte, allocator := context.temp_allocator) -> []string {
@@ -71,33 +72,86 @@ process_cwd_base :: proc(pid: posix.pid_t, allocator := context.temp_allocator) 
 // process_detail_text is pure: the arguments and the working-directory base
 // in, one short label out. Empty means the name already says it all.
 process_detail_text :: proc(name: string, args: []string, cwd: string, allocator := context.temp_allocator) -> string {
+	label, needs_cwd := process_detail_label(name, args, allocator)
+	if needs_cwd {
+		return with_cwd(label, cwd, allocator)
+	}
+	return label
+}
+
+process_detail_for_pid :: proc(pid: posix.pid_t, name: string, buffer: []byte) -> string {
+	args := process_arguments(pid, buffer)
+	label, needs_cwd := process_detail_label(name, args, context.temp_allocator)
+	if needs_cwd {
+		return with_cwd(label, process_cwd_base(pid), context.temp_allocator)
+	}
+	return label
+}
+
+process_detail_label :: proc(name: string, args: []string, allocator: runtime.Allocator) -> (string, bool) {
 	if len(args) == 0 {
-		return ""
+		return "", false
 	}
 	for prefix in INTERPRETER_PREFIXES {
 		if strings.has_prefix(name, prefix) {
-			return interpreter_detail(args, cwd, allocator)
+			label := interpreter_detail(prefix, args, allocator)
+			return label, label != ""
 		}
 	}
 	if label := chromium_detail(args, allocator); label != "" {
-		return label
+		return label, false
 	}
 	command := filepath.base(args[0])
 	if command != "" && command != name && !strings.has_prefix(args[0], "-") {
-		return with_cwd(command, cwd, allocator)
+		return command, true
 	}
-	return ""
+	return "", false
 }
 
-interpreter_detail :: proc(args: []string, cwd: string, allocator: runtime.Allocator) -> string {
+interpreter_detail :: proc(prefix: string, args: []string, allocator: runtime.Allocator) -> string {
 	target := ""
 	for index := 1; index < len(args); index += 1 {
 		arg := args[index]
-		if arg == "-m" && index + 1 < len(args) {
-			return with_cwd(strings.concatenate({"-m ", args[index + 1]}, allocator), cwd, allocator)
+		if arg == "--" && index + 1 < len(args) {
+			target = args[index + 1]
+			break
 		}
-		if arg == "-c" || arg == "-e" || arg == "-p" {
-			return with_cwd(arg, cwd, allocator)
+		// Inline programs are the target. Never display their source or
+		// mistake a subsequent program argument for a script.
+		switch prefix {
+		case "node", "bun", "deno":
+			switch arg {
+			case "-r", "--require", "--import", "-C", "--conditions":
+				index += 1
+				continue
+			case "-e", "--eval", "-p", "--print":
+				return arg
+			}
+		case "python":
+			switch arg {
+			case "-W", "-X":
+				index += 1
+				continue
+			case "-c":
+				return arg
+			case "-m":
+				if index + 1 < len(args) {
+					return strings.concatenate({"-m ", args[index + 1]}, allocator)
+				}
+				return ""
+			}
+		case "ruby":
+			if arg == "-r" || arg == "-I" {
+				index += 1
+				continue
+			}
+			if arg == "-e" {
+				return arg
+			}
+		case:
+			if arg == "-c" || arg == "-e" || arg == "-p" {
+				return arg
+			}
 		}
 		if !strings.has_prefix(arg, "-") {
 			target = arg
@@ -113,7 +167,7 @@ interpreter_detail :: proc(args: []string, cwd: string, allocator: runtime.Alloc
 	if parent != "" && parent != "." && parent != "/" {
 		label = strings.concatenate({parent, "/", file}, allocator)
 	}
-	return with_cwd(label, cwd, allocator)
+	return label
 }
 
 chromium_detail :: proc(args: []string, allocator: runtime.Allocator) -> string {

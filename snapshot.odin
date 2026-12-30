@@ -26,11 +26,13 @@ run_snapshot :: proc(out_dir: string) -> bool {
 		fmt.eprintln("[snapshot] no Metal device available")
 		return false
 	}
+	defer device->release()
 	queue := device->newCommandQueue()
 	if queue == nil {
 		fmt.eprintln("[snapshot] could not create Metal command queue")
 		return false
 	}
+	defer queue->release()
 
 	renderer := new(hw_interface.Renderer)
 	defer free(renderer)
@@ -93,11 +95,7 @@ run_snapshot :: proc(out_dir: string) -> bool {
 	}
 
 	// Popover light & dark (8h overview)
-	popover_8h_h := clamp(
-		m.header_height + m.labels_height + m.pad_y * 2 + 12 + f32(len(rollup_rows) * 2) * m.row_stride,
-		m.min_height,
-		m.max_height,
-	)
+	popover_8h_h := panel_popover_height_for_data_rows(len(rollup_rows) * 2, m)
 	panel.scroll = hw_interface.scroll_area_init()
 	panel_range_motion = {}
 	if !snapshot_render_scene(device, queue, renderer, scene, {m.panel_width, popover_8h_h}, rows, .Popover, false, fmt.tprintf("%s/popover_8h_light.png", out_dir), rollup_rows, rollup_header, .Hours_8) {
@@ -135,21 +133,6 @@ run_snapshot :: proc(out_dir: string) -> bool {
 }
 
 @(private="file")
-panel_popover_height_for_rows :: proc(rows: []Ui_Row, m: Panel_Metrics) -> f32 {
-	data_rows := 0
-	for row in rows {
-		if row.kind != .Header {
-			data_rows += 1
-		}
-	}
-	if data_rows == 0 {
-		data_rows = 1
-	}
-	chrome := m.header_height + m.labels_height + m.pad_y * 2 + 12
-	return clamp(chrome + f32(data_rows) * m.row_stride, m.min_height, m.max_height)
-}
-
-@(private="file")
 snapshot_render_scene :: proc(
 	device: ^MTL.Device,
 	queue: ^MTL.CommandQueue,
@@ -164,6 +147,7 @@ snapshot_render_scene :: proc(
 	rollup_header: string = "",
 	range: Panel_Range = .Live,
 ) -> bool {
+	_ = NS.scoped_autoreleasepool()
 	defer free_all(context.temp_allocator)
 	panel_compose_scene(scene, size, rows, mode, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), rollup_rows = rollup_rows, rollup_header = rollup_header, range = range)
 	if scene.overflow {
@@ -412,7 +396,7 @@ dev_compose_view :: proc(scene: ^hw_interface.Scene, view: string, dark: bool) -
 		size = {1200, 680}
 		panel_compose_scene(scene, size, rows, .Maximized, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), rollup_rows = rollup_rows, rollup_header = rollup_header, range = .Hours_8)
 	case "popover_8h":
-		h := clamp(m.header_height + m.labels_height + m.pad_y * 2 + 12 + f32(len(rollup_rows) * 2) * m.row_stride, m.min_height, m.max_height)
+		h := panel_popover_height_for_data_rows(len(rollup_rows) * 2, m)
 		size = {m.panel_width, h}
 		panel_compose_scene(scene, size, rows, .Popover, dark, now_s = 1.0, font_size = f32(FONT_SIZE_DEFAULT), rollup_rows = rollup_rows, rollup_header = rollup_header, range = .Hours_8)
 	case "settings":
@@ -481,11 +465,13 @@ run_dev_capture :: proc(spec, out_dir, view: string, dark: bool, pad_pt, scale: 
 		fmt.eprintln("[dev-capture] no Metal device available")
 		return false
 	}
+	defer device->release()
 	queue := device->newCommandQueue()
 	if queue == nil {
 		fmt.eprintln("[dev-capture] could not create Metal command queue")
 		return false
 	}
+	defer queue->release()
 	renderer := new(hw_interface.Renderer)
 	defer free(renderer)
 	if !hw_interface.renderer_init(renderer, device, .BGRA8Unorm, UI_METALLIB) {
@@ -499,7 +485,6 @@ run_dev_capture :: proc(spec, out_dir, view: string, dark: bool, pad_pt, scale: 
 		hw_interface.scene_destroy(scene)
 		free(scene)
 	}
-	scene.theme = panel_theme_for(dark, f32(FONT_SIZE_DEFAULT))
 	if apply_edits != "" {
 		if _, loaded_ok := hw_interface.dev_load_overrides_file(scene, apply_edits); !loaded_ok {
 			fmt.eprintln("[dev-capture] failed to load edits file:", apply_edits)

@@ -54,11 +54,14 @@ Rusage_Info_V2 :: struct {
 }
 #assert(size_of(Rusage_Info_V2) == 160)
 
+Prev_Native :: struct {
+	cpu_ticks, disk_write, start_abstime: u64,
+}
+
 Sampler :: struct {
-	previous_total:      map[posix.pid_t]u64, // pid -> cumulative CPU ticks (native rusage)
+	previous_native:     map[posix.pid_t]Prev_Native,
 	previous_ps:         map[posix.pid_t]f64, // pid -> cumulative CPU seconds (/bin/ps fallback)
-	previous_gpu:        map[posix.pid_t]u64, // pid -> cumulative GPU nanoseconds
-	previous_disk_write: map[posix.pid_t]u64, // pid -> cumulative physical bytes written
+	previous_gpu_clients: map[Gpu_Client_Key]u64,
 	details:             map[posix.pid_t]Detail_Entry, // pid -> label, read once per process
 	args_buffer:         []byte,
 	last_tick:           time.Tick,
@@ -67,10 +70,9 @@ Sampler :: struct {
 }
 
 sampler_destroy :: proc(sampler: ^Sampler) {
-	delete(sampler.previous_total)
+	delete(sampler.previous_native)
 	delete(sampler.previous_ps)
-	delete(sampler.previous_gpu)
-	delete(sampler.previous_disk_write)
+	delete(sampler.previous_gpu_clients)
 	for _, entry in sampler.details {
 		delete(entry.name)
 		delete(entry.detail)
@@ -79,10 +81,41 @@ sampler_destroy :: proc(sampler: ^Sampler) {
 	delete(sampler.args_buffer)
 }
 
+// Only reuse a baseline and cached label for the same process incarnation.
+sampler_native_previous :: proc(sampler: ^Sampler, pid: posix.pid_t, current: Prev_Native, name: string) -> (Prev_Native, Detail_Entry, bool) {
+	old, found := sampler.previous_native[pid]
+	if !found || old.start_abstime != current.start_abstime {
+		return current, {}, false
+	}
+	entry, known := sampler.details[pid]
+	if !known || entry.start_abstime != current.start_abstime || entry.name != name {
+		return old, {}, false
+	}
+	return old, entry, true
+}
+
+sampler_gpu_fractions :: proc(previous, current: map[Gpu_Client_Key]u64, seconds: f64, scratch := context.temp_allocator) -> map[posix.pid_t]f64 {
+	fractions := make(map[posix.pid_t]f64, len(current), scratch)
+	if seconds > 0 {
+		for key, ns in current {
+			if old, found := previous[key]; found && ns > old {
+				fractions[key.pid] += f64(ns - old) / 1e9 / seconds
+			}
+		}
+	}
+	return fractions
+}
+
 // sampler_scan returns one sample per process whose rusage could be read, with
 // cpu_fraction relative to the wall time since the previous scan. The first
 // scan after startup reports zero fractions: a delta needs two points.
 sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []Process_Sample {
+	samples, _ := sampler_scan_checked(sampler, scratch)
+	return samples
+}
+
+// Enumeration failure leaves the last successful scan's baselines intact.
+sampler_scan_checked :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> (samples: []Process_Sample, ok: bool) {
 	assert(sampler != nil, "sampler required")
 	if sampler.ticks_to_seconds == 0 {
 		timebase: Mach_Timebase
@@ -94,12 +127,12 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 	}
 	count := darwin.proc_listallpids(nil, 0)
 	if count <= 0 {
-		return nil
+		return nil, false
 	}
 	pids := make([]i32, count + 64, scratch)
 	listed := darwin.proc_listallpids(raw_data(pids), i32(len(pids) * size_of(i32)))
 	if listed <= 0 {
-		return nil
+		return nil, false
 	}
 	if int(listed) < len(pids) {
 		pids = pids[:int(listed)]
@@ -111,19 +144,17 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 		wall_seconds = time.duration_seconds(time.tick_diff(sampler.last_tick, now))
 	}
 
-	gpu_totals := gpu_time_by_pid(context.allocator)
+	gpu_clients := gpu_client_times(context.allocator)
+	gpu_fractions := sampler_gpu_fractions(sampler.previous_gpu_clients, gpu_clients, wall_seconds, scratch)
 
-	previous := sampler.previous_total
 	previous_ps := sampler.previous_ps
-	previous_disk_write := sampler.previous_disk_write
-	fresh := make(map[posix.pid_t]u64, len(pids), context.allocator)
-	fresh_disk_write := make(map[posix.pid_t]u64, len(pids), context.allocator)
+	fresh := make(map[posix.pid_t]Prev_Native, len(pids), context.allocator)
 	fresh_details := make(map[posix.pid_t]Detail_Entry, len(pids), context.allocator)
 	inaccessible := make(map[posix.pid_t]struct{}, 64, scratch)
 	if sampler.args_buffer == nil {
 		sampler.args_buffer = make([]byte, PROCARGS_BUFFER)
 	}
-	samples := make([dynamic]Process_Sample, 0, len(pids), scratch)
+	rows := make([dynamic]Process_Sample, 0, len(pids), scratch)
 	path_buffer: [posix.PATH_MAX]byte
 
 	for pid_value in pids {
@@ -133,7 +164,11 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 		pid := posix.pid_t(pid_value)
 		usage: Rusage_Info_V2
 		if darwin.proc_pid_rusage(pid, .V2, &usage) != 0 {
-			inaccessible[pid] = {}
+			// A process that exited during enumeration (ESRCH) needs no fallback.
+			err := posix.errno()
+			if err == .EPERM || err == .EACCES {
+				inaccessible[pid] = {}
+			}
 			continue
 		}
 		path_length := darwin.proc_pidpath(pid, &path_buffer[0], u32(len(path_buffer)))
@@ -141,49 +176,38 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 			continue
 		}
 
-		total := usage.ri_user_time + usage.ri_system_time
-		fraction: f64
-		if old_total, found := previous[pid]; found && wall_seconds > 0 && total >= old_total {
-			fraction = f64(total-old_total) * sampler.ticks_to_seconds / wall_seconds
+		current := Prev_Native{
+			cpu_ticks     = usage.ri_user_time + usage.ri_system_time,
+			disk_write    = usage.ri_diskio_byteswritten,
+			start_abstime = usage.ri_proc_start_abstime,
 		}
-
-		gpu_total := gpu_totals[pid]
-		gpu_fraction: f64
-		if old_gpu, found := sampler.previous_gpu[pid]; found && wall_seconds > 0 && gpu_total >= old_gpu {
-			gpu_fraction = f64(gpu_total-old_gpu) / 1e9 / wall_seconds
-		}
-
-		disk_write_total := usage.ri_diskio_byteswritten
-		disk_write_bps: f64
-		if old_write, found := previous_disk_write[pid]; found && wall_seconds > 0 && disk_write_total >= old_write {
-			disk_write_bps = f64(disk_write_total-old_write) / wall_seconds
-		}
-
-		fresh[pid] = total
-		fresh_disk_write[pid] = disk_write_total
+		fresh[pid] = current
 		name := filepath.base(string(path_buffer[:path_length]))
-		entry, known := sampler.details[pid]
-		if known && entry.name == name {
+		old, entry, cached := sampler_native_previous(sampler, pid, current, name)
+		fraction, disk_write_bps: f64
+		if wall_seconds > 0 && current.cpu_ticks > old.cpu_ticks {
+			fraction = f64(current.cpu_ticks - old.cpu_ticks) * sampler.ticks_to_seconds / wall_seconds
+		}
+		if wall_seconds > 0 && current.disk_write > old.disk_write {
+			disk_write_bps = f64(current.disk_write - old.disk_write) / wall_seconds
+		}
+
+		if cached {
 			delete_key(&sampler.details, pid)
 		} else {
-			if known {
-				delete(entry.name)
-				delete(entry.detail)
-				delete_key(&sampler.details, pid)
-			}
-			args := process_arguments(pid, sampler.args_buffer)
 			entry = Detail_Entry{
-				name   = strings.clone(name),
-				detail = strings.clone(process_detail_text(name, args, process_cwd_base(pid))),
+				name          = strings.clone(name),
+				detail        = strings.clone(process_detail_for_pid(pid, name, sampler.args_buffer)),
+				start_abstime = current.start_abstime,
 			}
 		}
 		fresh_details[pid] = entry
-		append(&samples, Process_Sample{
+		append(&rows, Process_Sample{
 			pid            = i32(pid),
 			name           = strings.clone(name, scratch),
 			detail         = strings.clone(entry.detail, scratch),
 			cpu_fraction   = fraction,
-			gpu_fraction   = gpu_fraction,
+			gpu_fraction   = gpu_fractions[pid],
 			memory_bytes   = usage.ri_phys_footprint,
 			disk_write_bps = disk_write_bps,
 		})
@@ -191,47 +215,37 @@ sampler_scan :: proc(sampler: ^Sampler, scratch := context.temp_allocator) -> []
 
 	fresh_ps := make(map[posix.pid_t]f64, len(inaccessible), context.allocator)
 	if len(inaccessible) > 0 {
-		for row in ps_sample_processes(scratch) {
-			if row.pid not_in inaccessible {
-				continue
-			}
+		for row in ps_fallback_scan(inaccessible, scratch) {
 			fraction: f64
 			if old_seconds, found := previous_ps[row.pid]; found && wall_seconds > 0 && row.cpu_seconds >= old_seconds {
 				fraction = (row.cpu_seconds - old_seconds) / wall_seconds
 			}
-			gpu_total := gpu_totals[row.pid]
-			gpu_fraction: f64
-			if old_gpu, found := sampler.previous_gpu[row.pid]; found && wall_seconds > 0 && gpu_total >= old_gpu {
-				gpu_fraction = f64(gpu_total-old_gpu) / 1e9 / wall_seconds
-			}
 			fresh_ps[row.pid] = row.cpu_seconds
-			append(&samples, Process_Sample{
+			append(&rows, Process_Sample{
 				pid          = i32(row.pid),
-				name         = strings.clone(row.name, scratch),
+				name         = row.name,
 				cpu_fraction = fraction,
-				gpu_fraction = gpu_fraction,
+				gpu_fraction = gpu_fractions[row.pid],
 				memory_bytes = row.rss_bytes,
 			})
 		}
 	}
 
-	for _, entry in sampler.details { // exited processes
+	for _, entry in sampler.details { // exited processes and obsolete labels
 		delete(entry.name)
 		delete(entry.detail)
 	}
 	delete(sampler.details)
 	sampler.details = fresh_details
-	delete(previous) // counters of exited processes disappear with the old map
+	delete(sampler.previous_native)
 	delete(previous_ps)
-	delete(sampler.previous_gpu)
-	delete(previous_disk_write)
-	sampler.previous_total = fresh
+	delete(sampler.previous_gpu_clients)
+	sampler.previous_native = fresh
 	sampler.previous_ps = fresh_ps
-	sampler.previous_gpu = gpu_totals
-	sampler.previous_disk_write = fresh_disk_write
+	sampler.previous_gpu_clients = gpu_clients
 	sampler.last_tick = now
 	sampler.has_previous = true
-	return samples[:]
+	return rows[:], true
 }
 
 Ps_Row :: struct {
@@ -241,16 +255,25 @@ Ps_Row :: struct {
 	name:        string,
 }
 
-// ps_sample_processes invokes macOS's setuid /bin/ps once to read cumulative
+PS_FALLBACK_TIMEOUT :: 2 * time.Second
+
+// ps_fallback_scan invokes macOS's setuid /bin/ps once to read cumulative
 // CPU time and RSS for processes owned by other users (mds, mds_stores,
 // _spotlight, WindowServer, etc.).
 //
 // Uses os.process_start + posix.waitpid instead of os.process_exec because
 // Odin's process_wait uses kqueue EVFILT_PROC, which macOS refuses with EPERM
 // on setuid-root children like /bin/ps.
-ps_sample_processes :: proc(allocator := context.temp_allocator) -> []Ps_Row {
+ps_fallback_scan :: proc(inaccessible: map[posix.pid_t]struct{}, allocator := context.temp_allocator) -> []Ps_Row {
+	started := time.tick_now()
 	r, w, pipe_err := os.pipe()
 	if pipe_err != nil {
+		return nil
+	}
+	defer os.close(r)
+	fd := posix.FD(os.fd(r))
+	if posix.fcntl(fd, .SETFL, i32(posix.O_NONBLOCK)) < 0 {
+		os.close(w)
 		return nil
 	}
 	process, start_err := os.process_start({
@@ -259,35 +282,72 @@ ps_sample_processes :: proc(allocator := context.temp_allocator) -> []Ps_Row {
 	})
 	os.close(w)
 	if start_err != nil {
-		os.close(r)
 		return nil
 	}
-	stdout, read_err := os.read_entire_file(r, allocator)
-	os.close(r)
-
+	pid := posix.pid_t(process.pid)
 	status: i32
-	for {
-		res := posix.waitpid(posix.pid_t(process.pid), &status, {})
-		if res >= 0 {
-			break
-		}
-		if posix.errno() != .EINTR {
-			break
+	reaped := false
+	defer {
+		if !reaped && posix.kill(pid, .SIGKILL) == .OK {
+			for posix.waitpid(pid, &status, {}) < 0 && posix.errno() == .EINTR {}
 		}
 	}
 
-	if read_err != nil || !posix.WIFEXITED(status) || posix.WEXITSTATUS(status) != 0 || len(stdout) == 0 {
-		delete(stdout, allocator)
-		return nil
+	stdout := make([dynamic]byte, 0, 64 * 1024, allocator)
+	defer delete(stdout)
+	buffer: [16384]byte
+	fds := [1]posix.pollfd{{fd = fd, events = {.IN}}}
+	for {
+		left := PS_FALLBACK_TIMEOUT - time.tick_since(started)
+		if left <= 0 {
+			return nil
+		}
+		ready := posix.poll(&fds[0], 1, i32((left + time.Millisecond - 1) / time.Millisecond))
+		if ready < 0 && posix.errno() == .EINTR {
+			continue
+		}
+		if ready <= 0 || .NVAL in fds[0].revents || .ERR in fds[0].revents {
+			return nil
+		}
+		n := posix.read(fd, &buffer[0], len(buffer))
+		if n == 0 {
+			break
+		}
+		if n < 0 {
+			err := posix.errno()
+			if err == .EINTR || err == .EAGAIN {
+				continue
+			}
+			return nil
+		}
+		append(&stdout, ..buffer[:n])
 	}
-	rows := parse_ps_output(string(stdout), allocator)
-	delete(stdout, allocator)
-	return rows
+
+	// Closing stdout does not imply exit. Share the read deadline with waitpid.
+	for time.tick_since(started) < PS_FALLBACK_TIMEOUT {
+		res := posix.waitpid(pid, &status, {.NOHANG})
+		if res == pid {
+			reaped = true
+			if posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0 {
+				return parse_ps_output(string(stdout[:]), allocator, inaccessible)
+			}
+			return nil
+		}
+		if res < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			reaped = true // no child to signal
+			return nil
+		}
+		time.sleep(time.Millisecond)
+	}
+	return nil
 }
 
 // parse_ps_output parses lines produced by `/bin/ps -ax -o pid=,rss=,time=,comm=`.
 // Returned row names are cloned into allocator so the raw stdout buffer can be freed.
-parse_ps_output :: proc(output: string, allocator := context.temp_allocator) -> []Ps_Row {
+parse_ps_output :: proc(output: string, allocator := context.temp_allocator, inaccessible: map[posix.pid_t]struct{} = nil) -> []Ps_Row {
 	rows := make([dynamic]Ps_Row, 0, 128, allocator)
 	remaining := output
 	for line in strings.split_lines_iterator(&remaining) {
@@ -299,16 +359,19 @@ parse_ps_output :: proc(output: string, allocator := context.temp_allocator) -> 
 		if !ok_pid {
 			continue
 		}
+		pid_val, pid_ok := strconv.parse_i64(pid_tok)
+		if !pid_ok || pid_val <= 0 || pid_val > i64(max(i32)) {
+			continue
+		}
+		if inaccessible != nil && posix.pid_t(pid_val) not_in inaccessible {
+			continue
+		}
 		rss_tok, after_rss, ok_rss := split_first_field(after_pid)
 		if !ok_rss {
 			continue
 		}
 		time_tok, comm, ok_time := split_first_field(after_rss)
 		if !ok_time || comm == "" {
-			continue
-		}
-		pid_val, pid_ok := strconv.parse_i64(pid_tok)
-		if !pid_ok || pid_val <= 0 {
 			continue
 		}
 		rss_kib, rss_ok := strconv.parse_u64(rss_tok)

@@ -48,5 +48,14 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 # Ad-hoc signing: TCC and notification registration on recent macOS expect a
-# code signature even for a locally built bundle.
-codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# code signature even for a locally built bundle. A real failure is fatal: an
+# unsigned bundle installs and then never receives banners. Set
+# HW_NO_CODESIGN=1 to build one on purpose.
+if [ "${HW_NO_CODESIGN:-0}" = "1" ]; then
+  echo "[bundle.sh] skipping codesign (HW_NO_CODESIGN=1)" >&2
+else
+  if ! codesign --force --sign - "$APP_DIR"; then
+    echo "bundle.sh: codesign failed; set HW_NO_CODESIGN=1 to build an unsigned bundle" >&2
+    exit 1
+  fi
+fi

@@ -439,3 +439,120 @@ test_rollup_disk_writes_roundtrip_and_v1_compat :: proc(t: ^testing.T) {
 	testing.expect(t, v1_entry != nil, "v1 entry must load")
 	testing.expect_value(t, v1_entry.buckets[0].disk_write_bytes, u64(0))
 }
+
+@(private="file")
+rollup_test_source_with_bucket :: proc(bucket: Rollup_Bucket) -> Rollup {
+	r: Rollup
+	entry := new(Rollup_Entry, context.allocator)
+	entry.name = strings.clone("hog", context.allocator)
+	append(&entry.buckets, bucket)
+	r.entries = make(map[string]^Rollup_Entry, 1, context.allocator)
+	r.entries[entry.name] = entry
+	return r
+}
+
+@(test)
+test_rollup_load_rejects_nonfinite_negative_and_bad_minute :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	base := rollup_test_base()
+	nan_value := transmute(f64)u64(0x7ff8000000000000)
+	inf_value := transmute(f64)u64(0x7ff0000000000000)
+	good := Rollup_Bucket{minute = base, samples = 1, cpu_sum = 10, cpu_peak = 10, cpu_seconds = 1, mem_sum = 10, mem_peak = 10, disk_write_peak = 1}
+	bad_buckets := []Rollup_Bucket{good, good, good, good, good, good}
+	bad_buckets[0].cpu_sum = nan_value
+	bad_buckets[1].cpu_peak = inf_value
+	bad_buckets[2].cpu_seconds = -1
+	bad_buckets[3].mem_sum = nan_value
+	bad_buckets[4].disk_write_peak = -5
+	bad_buckets[5].minute = 0
+	for bucket, i in bad_buckets {
+		path := fmt.tprintf("rollup_bad_record_test_%d.bin", i)
+		defer os.remove(path)
+		source := rollup_test_source_with_bucket(bucket)
+		defer rollup_destroy(&source)
+		testing.expect(t, rollup_save(&source, path), "save succeeds")
+		loaded: Rollup
+		defer rollup_destroy(&loaded)
+		testing.expect(t, !rollup_load(&loaded, path, base + 60), "invalid record is rejected")
+		testing.expect_value(t, len(loaded.entries), 0)
+	}
+}
+
+@(test)
+test_rollup_load_coalesces_duplicate_minutes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	base := rollup_test_base()
+	source: Rollup
+	defer rollup_destroy(&source)
+	entry := new(Rollup_Entry, context.allocator)
+	entry.name = strings.clone("hog", context.allocator)
+	append(&entry.buckets, Rollup_Bucket{minute = base, samples = 1, cpu_sum = 10, cpu_peak = 5, cpu_seconds = 1, mem_sum = 100, mem_peak = 100, disk_write_bytes = 10, disk_write_peak = 3})
+	append(&entry.buckets, Rollup_Bucket{minute = base, samples = 2, cpu_sum = 30, cpu_peak = 50, cpu_seconds = 2, mem_sum = 200, mem_peak = 60, disk_write_bytes = 20, disk_write_peak = 9})
+	source.entries = make(map[string]^Rollup_Entry, 1, context.allocator)
+	source.entries[entry.name] = entry
+	path := "rollup_duplicate_test.bin"
+	defer os.remove(path)
+	testing.expect(t, rollup_save(&source, path), "save succeeds")
+	loaded: Rollup
+	defer rollup_destroy(&loaded)
+	testing.expect(t, rollup_load(&loaded, path, base + 60), "load succeeds")
+	hog := loaded.entries["hog"]
+	testing.expect_value(t, len(hog.buckets), 1)
+	merged := hog.buckets[0]
+	testing.expect_value(t, merged.samples, u32(3))
+	testing.expect_value(t, merged.cpu_sum, f64(40))
+	testing.expect_value(t, merged.cpu_peak, f64(50))
+	testing.expect_value(t, merged.cpu_seconds, f64(3))
+	testing.expect_value(t, merged.mem_sum, f64(300))
+	testing.expect_value(t, merged.mem_peak, u64(100))
+	testing.expect_value(t, merged.disk_write_bytes, u64(30))
+	testing.expect_value(t, merged.disk_write_peak, f64(9))
+}
+
+@(test)
+test_rollup_append_prunes_future_buckets_after_clock_jump :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	rollup: Rollup
+	defer rollup_destroy(&rollup)
+	base := rollup_test_base()
+	rollup_append(&rollup, []Group_Sample{{name = "hog", cpu_percent = 50, memory_bytes = 100 << 20}}, base + 7200, 60)
+	testing.expect(t, "hog" in rollup.entries, "future bucket recorded under the jumped clock")
+	// The clock jumps back: the future bucket is more than one bucket ahead
+	// of now and is pruned even though the tick itself is ignored per-group.
+	rollup_append(&rollup, []Group_Sample{{name = "hog", cpu_percent = 50, memory_bytes = 100 << 20}}, base, 60)
+	testing.expect(t, "hog" not_in rollup.entries, "future bucket pruned after backward jump")
+}
+
+@(test)
+test_rollup_save_empty_sets_last_saved_and_clears_dirty :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	base := rollup_test_base()
+	path := "rollup_empty_save_test.bin"
+	defer os.remove(path)
+	rollup: Rollup
+	defer rollup_destroy(&rollup)
+	rollup.dirty = true
+	testing.expect(t, rollup_save(&rollup, path, base), "empty save succeeds")
+	testing.expect_value(t, rollup.last_saved_minute, base)
+	testing.expect_value(t, rollup.dirty, false)
+	rollup_append(&rollup, []Group_Sample{{name = "hog", cpu_percent = 50, memory_bytes = 100 << 20}}, base, 60)
+	testing.expect_value(t, rollup.dirty, true)
+	testing.expect(t, rollup_save(&rollup, path), "save succeeds")
+	testing.expect_value(t, rollup.dirty, false)
+	testing.expect_value(t, rollup.last_saved_minute, base)
+}
+
+@(test)
+test_format_bytes_boundary_rounding_and_nonfinite_guards :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	inf_value := transmute(f64)u64(0x7ff0000000000000)
+	nan_value := transmute(f64)u64(0x7ff8000000000000)
+	testing.expect_value(t, format_bytes(1048575), "1.0 MB")
+	testing.expect_value(t, format_bytes((1 << 30) - 1), "1.00 GB")
+	testing.expect_value(t, format_bytes(u64(9.999 * f64(1 << 30))), "10.0 GB")
+	testing.expect_value(t, format_bytes_rate(inf_value), "0 KB/s")
+	testing.expect_value(t, format_bytes_rate(nan_value), "0 KB/s")
+	testing.expect_value(t, format_bytes_rate(-1), "0 KB/s")
+	testing.expect_value(t, format_duration_short(inf_value), "0s")
+	testing.expect_value(t, format_duration_short(nan_value), "0s")
+}

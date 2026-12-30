@@ -35,6 +35,9 @@ RSS_OVER_LIMIT_COUNT=0
 APP_PID=""
 APP_LOG=""
 AGENT_WAS_LOADED=false
+INSTALLED_APP_WAS_RUNNING=false
+INSTALLED_APP_PID=""
+INSTALLED_APP_PATH=""
 
 case "$RSS_LIMIT_MB" in
   ''|0|*[!0-9]*)
@@ -90,6 +93,31 @@ resume_installed_agent() {
   if [ "$AGENT_WAS_LOADED" = true ] && [ -f "$PLIST" ]; then
     launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null ||
       printf '[%s] could not restart the installed agent\n' "$NAME" >&2
+  fi
+}
+
+# An installed .app copy (login item or a hand-launched bundle) is a second
+# daemon too: it would double every alert and fight the watcher for the socket.
+suspend_installed_app() {
+  installed=$(ps -axo pid=,command= |
+    awk '/hw_activity_monitor\.app\/Contents\/MacOS\/hw_activity_monitor$/ {print $1 " " $2; exit}')
+  [ -n "$installed" ] || return 0
+  INSTALLED_APP_WAS_RUNNING=true
+  INSTALLED_APP_PID=${installed%% *}
+  INSTALLED_APP_PATH=${installed#* }
+  stop_pid "$INSTALLED_APP_PID"
+  printf '[%s] installed app copy stopped until the watcher exits (%s)\n' \
+    "$NAME" "$INSTALLED_APP_PATH"
+}
+
+resume_installed_app() {
+  # The agent restarts its own copy; reopening the bundle as well would leave
+  # two daemons running.
+  [ "$AGENT_WAS_LOADED" = true ] && return 0
+  if [ "$INSTALLED_APP_WAS_RUNNING" = true ] && [ -n "$INSTALLED_APP_PATH" ] &&
+    [ -d "$INSTALLED_APP_PATH" ]; then
+    /usr/bin/open -n "$INSTALLED_APP_PATH" ||
+      printf '[%s] could not reopen %s\n' "$NAME" "$INSTALLED_APP_PATH" >&2
   fi
 }
 
@@ -159,6 +187,7 @@ cleanup() {
   stop_owned_processes
   rm -f "$APP_PID_FILE" "$WATCHER_PID_FILE"
   rmdir "$LOCK" 2>/dev/null || true
+  resume_installed_app
   resume_installed_agent
   exit "$status"
 }
@@ -166,17 +195,28 @@ cleanup() {
 mkdir -p "$BUILD"
 if ! mkdir "$LOCK" 2>/dev/null; then
   existing=$(sed -n '1p' "$WATCHER_PID_FILE" 2>/dev/null || true)
-  if [ -n "$existing" ] && kill -0 "$existing" 2>/dev/null; then
-    printf '[%s] dev watcher already running as pid %s\n' "$NAME" "$existing"
-    exit 0
+  # A recycled pid is not a watcher: confirm the process really runs dev.sh.
+  existing_command=""
+  if [ -n "$existing" ]; then
+    existing_command=$(ps -p "$existing" -o command= 2>/dev/null || true)
   fi
+  case "$existing_command" in
+    *dev.sh*)
+      printf '[%s] dev watcher already running as pid %s\n' "$NAME" "$existing"
+      exit 0
+      ;;
+  esac
   rm -f "$APP_PID_FILE" "$WATCHER_PID_FILE"
   rmdir "$LOCK" 2>/dev/null || true
   mkdir "$LOCK"
 fi
 
-printf '%s\n' "$$" > "$WATCHER_PID_FILE"
+# Write the pid atomically: a reader must never see a half-written file, and a
+# concurrently exiting watcher must not leave its pid behind.
+printf '%s\n' "$$" > "$WATCHER_PID_FILE.$$"
+mv -f "$WATCHER_PID_FILE.$$" "$WATCHER_PID_FILE"
 trap cleanup INT TERM EXIT
+suspend_installed_app
 suspend_installed_agent
 stop_owned_processes
 rebuild_and_launch || exit 1

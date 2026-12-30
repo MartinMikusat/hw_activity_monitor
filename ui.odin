@@ -14,6 +14,7 @@ import "core:slice"
 import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
+import NS "core:sys/darwin/Foundation"
 
 NSVARIABLE_STATUS_ITEM_LENGTH :: -1.0
 // The status title is set in Iosevka, the panel's monospace face, at a menu bar
@@ -142,12 +143,6 @@ ui_total_percent :: proc(samples: []Process_Sample, cpu_count: int) -> f64 {
 		total += sample.cpu_fraction
 	}
 	return clamp(total / f64(cpu_count) * 100, 0, 100)
-}
-
-sort_by_cpu :: proc(samples: []Process_Sample) {
-	slice.sort_by(samples, proc(a, b: Process_Sample) -> bool {
-		return a.cpu_fraction > b.cpu_fraction
-	})
 }
 
 // ui_group_urgency ranks what is consuming the most of its budget over the
@@ -865,15 +860,21 @@ ui_order_rows :: proc(
 		}
 	}
 
-	for &entry in order.groups {
-		present := false
-		for row in rows {
-			if row.kind == .Group && row.key == entry.name {
-				present = true
-				break
-			}
+	index_by_name := make(map[string]int, len(order.groups) + 8, context.temp_allocator)
+	defer delete(index_by_name)
+	for &entry, index in order.groups {
+		index_by_name[entry.name] = index
+	}
+	present_groups := make(map[string]bool, len(rows), context.temp_allocator)
+	defer delete(present_groups)
+	for row in rows {
+		if row.kind == .Group {
+			present_groups[row.key] = true
 		}
-		if !present {
+	}
+
+	for &entry in order.groups {
+		if !(entry.name in present_groups) {
 			if entry.present {
 				entry.present = false
 				entry.absent = now
@@ -885,12 +886,13 @@ ui_order_rows :: proc(
 	}
 
 	for row in rows {
-		if row.kind != .Group || ui_order_find(order, row.key) != -1 {
+		if row.kind != .Group || row.key in index_by_name {
 			continue
 		}
-		entry := Panel_Group_Order{name = strings.clone(row.key), present = true}
-		append(&order.groups, entry)
-		ui_order_append_block(&ordered, rows, &order.groups[len(order.groups)-1])
+		append(&order.groups, Panel_Group_Order{name = strings.clone(row.key), present = true})
+		index := len(order.groups) - 1
+		index_by_name[row.key] = index
+		ui_order_append_block(&ordered, rows, &order.groups[index])
 	}
 
 	// Standalone notes ("All quiet") belong to no group and keep their place at
@@ -901,22 +903,21 @@ ui_order_rows :: proc(
 		}
 	}
 
-	stale := make([dynamic]int, 0, len(order.groups), context.temp_allocator)
-	for &entry, index in order.groups {
-		if entry.present {
+	// Compact stale entries in one pass instead of removing in place.
+	write := 0
+	for index in 0 ..< len(order.groups) {
+		entry := &order.groups[index]
+		if !entry.present && time.tick_diff(entry.absent, now) > grace {
+			delete(entry.name, context.allocator)
+			delete(entry.pids)
 			continue
 		}
-		if time.tick_diff(entry.absent, now) > grace {
-			append(&stale, index)
+		if write != index {
+			order.groups[write] = entry^
 		}
+		write += 1
 	}
-	for index := len(stale) - 1; index >= 0; index -= 1 {
-		entry := &order.groups[stale[index]]
-		delete(entry.name, context.allocator)
-		delete(entry.pids)
-		ordered_remove(&order.groups, stale[index])
-	}
-	delete(stale)
+	resize(&order.groups, write)
 	return ordered[:]
 }
 
@@ -1210,6 +1211,13 @@ ui_copy_diagnostics :: proc() {
 // --------------------------------------------------------------------- app
 
 ui_start :: proc() -> bool {
+	ok := false
+	defer if !ok {
+		// Headless fallback: never let snapshots post to an undrained main queue.
+		ui_state.app = nil
+		ui_state.status_item = nil
+		ui_state.button = nil
+	}
 	if !darwin_objc_init() {
 		return false
 	}
@@ -1243,6 +1251,7 @@ ui_start :: proc() -> bool {
 		sel_registerName("sendActionOn:"),
 		NSEVENT_MASK_LEFT_MOUSE_UP | NSEVENT_MASK_RIGHT_MOUSE_UP,
 	)
+	ok = true
 	return true
 }
 
@@ -1312,6 +1321,7 @@ ui_set_status_title :: proc(text: string) {
 		msg_void_id(button, sel_registerName("setAttributedTitle:"), attributed)
 		size := msg_size_0(attributed, sel_registerName("size"))
 		msg_void_f64(item, sel_registerName("setLength:"), f64(size.width) + STATUS_TITLE_PADDING)
+		msg_void0(attributed, sel_registerName("release"))
 		return
 	}
 	// Fallbacks: a plain title with the variable length.
@@ -1379,6 +1389,7 @@ ui_post_snapshot :: proc(
 
 ui_apply_snapshot_c :: proc "c" (raw_snapshot: rawptr) {
 	context = runtime.default_context()
+	_ = NS.scoped_autoreleasepool()
 	ui_apply_snapshot((^Ui_Snapshot)(raw_snapshot))
 }
 
@@ -1396,7 +1407,9 @@ ui_apply_snapshot :: proc(snapshot: ^Ui_Snapshot) {
 		ui_snapshot_applied = true
 		log_event(monitor.log, "ui_ready", fmt.tprintf("\"rows\":%d,\"panel\":\"clay\"", len(snapshot.rows)))
 	}
-	panel_content_changed()
+	if panel_window.visible {
+		panel_content_changed()
+	}
 	if previous != nil {
 		ui_snapshot_destroy(previous)
 	}

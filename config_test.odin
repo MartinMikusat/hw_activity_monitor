@@ -4,6 +4,7 @@
 package activity_monitor
 
 import "core:encoding/json"
+import "core:os"
 import "core:strings"
 import "core:testing"
 
@@ -54,4 +55,36 @@ config_theme_round_trips_by_name :: proc(t: ^testing.T) {
 	c.font_size = 40
 	config_validate(&c)
 	testing.expect_value(t, c.font_size, f64(FONT_SIZE_MAX))
+}
+
+@(test)
+test_config_load_malformed_leaves_defaults_untouched :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	path := "config_malformed_test.json"
+	defer os.remove(path)
+	// A valid field precedes the error; a non-transactional load would leave
+	// interval_seconds half-applied.
+	testing.expect(t, os.write_entire_file(path, transmute([]byte)string(`{"interval_seconds": 42,`)) == nil)
+	config := config_defaults()
+	config_load(&config, path)
+	testing.expect_value(t, config.interval_seconds, f64(5))
+	testing.expect_value(t, config.theme, Theme.System)
+	testing.expect_value(t, len(config.safelist), len(DEFAULT_SAFELIST))
+}
+
+@(test)
+test_config_save_atomic_round_trip :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	path := "config_atomic_test/config.json"
+	defer os.remove(path)
+	defer os.remove("config_atomic_test")
+	config := config_defaults()
+	config.theme = .Dark
+	config.interval_seconds = 7
+	testing.expect(t, config_save(config, path), "save succeeds")
+	testing.expect(t, !os.exists("config_atomic_test/config.json.tmp"), "no tmp file is left behind")
+	loaded := config_defaults()
+	config_load(&loaded, path)
+	testing.expect_value(t, loaded.theme, Theme.Dark)
+	testing.expect_value(t, loaded.interval_seconds, f64(7))
 }
