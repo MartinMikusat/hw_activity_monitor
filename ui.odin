@@ -1323,7 +1323,7 @@ ui_set_status_title :: proc(text: string) {
 // available.
 ui_active_cpu_count :: proc() -> int {
 	if objc_send_address == nil {
-		return 1
+		return max(1, os.get_processor_core_count())
 	}
 	info := msg_id0(objc_getClass("NSProcessInfo"), sel_registerName("processInfo"))
 	count := msg_u64_0(info, sel_registerName("activeProcessorCount"))

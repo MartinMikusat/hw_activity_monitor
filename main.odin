@@ -86,6 +86,7 @@ monitor_apply_pending_config :: proc() {
 
 main :: proc() {
 	once := false
+	mcp_mode := false
 	snapshot_dir := ""
 	config_path_override := ""
 	list_ids := false
@@ -101,6 +102,8 @@ main :: proc() {
 		switch {
 		case argument == "--once":
 			once = true
+		case argument == "--mcp":
+			mcp_mode = true
 		case argument == "--version":
 			fmt.printf("hw_activity_monitor %s\n", VERSION)
 			return
@@ -131,9 +134,14 @@ main :: proc() {
 		case strings.has_prefix(argument, "--config="):
 			config_path_override = argument[len("--config="):]
 		case:
-			fmt.eprintln("usage: hw_activity_monitor [--once] [--version] [--snapshot=DIR] [--list-ids] [--capture=all|ID,...] [--capture-out=DIR] [--view=popover|maximized|maximized_8h|popover_8h|settings] [--theme=light|dark] [--pad=PT] [--scale=N] [--apply-edits=FILE] [--dev-overlay=ID] [--config=PATH]")
+			fmt.eprintln("usage: hw_activity_monitor [--once] [--mcp] [--version] [--snapshot=DIR] [--list-ids] [--capture=all|ID,...] [--capture-out=DIR] [--view=popover|maximized|maximized_8h|popover_8h|settings] [--theme=light|dark] [--pad=PT] [--scale=N] [--apply-edits=FILE] [--dev-overlay=ID] [--config=PATH]")
 			os.exit(2)
 		}
+	}
+
+	if mcp_mode {
+		run_mcp(config_path_override)
+		return
 	}
 
 	if list_ids {
@@ -220,6 +228,7 @@ run_app :: proc(config: Config) {
 	backend := notify_init(monitor.log)
 	update_auto_enabled = config.auto_update
 	login_item_register(config.launch_at_login)
+	_ = ipc_start()
 
 	log_event(monitor.log, "started", fmt.tprintf(
 		"\"pid\":%d,\"interval_seconds\":%.0f,\"cpu_percent\":%.0f,\"memory_mb\":%.0f,\"disk_write_mb_per_s\":%.0f,\"sustained_seconds\":%.0f,\"cooldown_seconds\":%.0f,\"notifications\":%s",
@@ -336,12 +345,25 @@ monitor_tick :: proc() -> f64 {
 			notified,
 		))
 	}
+	cpu_cores := ui_active_cpu_count()
+	total_percent := ui_total_percent(samples, cpu_cores)
+	ipc_update_snapshot(
+		groups,
+		samples,
+		trends,
+		&monitor.tracker,
+		monitor.config,
+		total_percent,
+		cpu_cores,
+		now,
+		now_unix,
+	)
 	ui_post_snapshot(
 		groups,
 		samples,
 		trends,
 		Ui_Build_Options{
-			total_percent = ui_total_percent(samples, ui_active_cpu_count()),
+			total_percent = total_percent,
 			process_count = len(samples),
 			config        = monitor.config,
 			display       = &monitor.display,

@@ -31,6 +31,7 @@ separate small numbers.
 ./uninstall.sh               # unload and remove bundle (config and logs kept)
 ./dev.sh                     # watcher: rebuild and relaunch on source changes
 hw_activity_monitor --once   # sample twice, print the busiest groups with CPU and memory
+hw_activity_monitor --mcp    # run the stdio MCP server for agent queries
 hw_activity_monitor --version
 ```
 

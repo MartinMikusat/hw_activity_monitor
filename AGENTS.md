@@ -159,3 +159,14 @@ reports runaway CPU and memory and never kills anything.
   each must alert as 240%, not three times at 80%. CPU and memory keep
   independent episodes per name: a dimension that drops below its budget resets
   even while the other stays hot.
+- Agent access (IPC + MCP): `ipc.odin` serves the latest in-memory snapshot,
+  active alert episodes, and live 8-hour rollup over an owner-only (`0600`)
+  Unix domain socket at `~/Library/Application Support/hw_activity_monitor/daemon.sock`
+  (`HW_ACTIVITY_MONITOR_SOCK` override for tests), with zero disk writes on
+  each tick. `mcp.odin` (`hw_activity_monitor --mcp`, launched via
+  `scripts/hw-activity-monitor-mcp`) exposes five read-only MCP stdio tools
+  (`activity_current`, `activity_history`, `activity_alerts`, `activity_process`,
+  `activity_config`); when the daemon socket is unavailable it falls back to a
+  fresh one-second libproc/GPU sample, the persisted `history_8h.bin`, the
+  JSONL log, and `config.json`. `skills/activity-monitor/SKILL.md` teaches
+  agents when to call these tools.

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Launcher for the hw-activity-monitor MCP stdio server.
+# Resolves symlinks (e.g. ~/.local/bin/hw-activity-monitor-mcp) back to this repo
+# and execs `hw_activity_monitor --mcp` with stdout kept strictly clean for JSON-RPC.
+set -eu
+
+SELF=$0
+while [ -L "$SELF" ]; do
+  LINK=$(readlink "$SELF")
+  case "$LINK" in
+    /*) SELF=$LINK ;;
+    *)  SELF="$(dirname -- "$SELF")/$LINK" ;;
+  esac
+done
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)
+
+if [ -n "${HW_ACTIVITY_MONITOR_BIN:-}" ] && [ -x "$HW_ACTIVITY_MONITOR_BIN" ]; then
+  exec "$HW_ACTIVITY_MONITOR_BIN" --mcp "$@"
+fi
+
+if [ -x "$ROOT/build/hw_activity_monitor" ]; then
+  exec "$ROOT/build/hw_activity_monitor" --mcp "$@"
+fi
+
+# Build once if missing; keep stdout completely clean for MCP JSON-RPC framing.
+"$ROOT/build.sh" release >&2
+exec "$ROOT/build/hw_activity_monitor" --mcp "$@"
